@@ -212,7 +212,12 @@ class HostSupervisor:
         # projects; only the cwd differs per project.
         home = self.user_home(user_id)
         env = {
-            **os.environ,
+            # Tenant tools must never inherit platform/provider/host credentials,
+            # Python injection settings, proxy credentials, or SSH agent sockets.
+            **{key: value for key, value in os.environ.items() if key in {
+                "PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR",
+                "SYSTEMROOT", "WINDIR",
+            }},
             "HOME": str(home),
             "XDG_CONFIG_HOME": str(home / "config"),
             "XDG_DATA_HOME": str(home / "data"),
@@ -366,6 +371,8 @@ class HostSupervisor:
             return None
 
         def _drop_privileges() -> None:  # pragma: no cover - Linux/root only
+            os.setgroups([])
+            os.umask(0o077)
             os.setgid(uid)
             os.setuid(uid)
 
@@ -429,6 +436,11 @@ class HostSupervisor:
         model: str = "",
     ) -> None:
         """Spawn one isolated runtime for one project. No-op if already running."""
+        if not self._isolation_available():
+            detail = "Per-user isolation requires a Linux host running the supervisor as root."
+            logger.error("Refusing runtime %s: %s", runtime_id, detail)
+            self._report_status(runtime_id, "failed", detail=detail)
+            return
         resolved_project = str(project_id or DEFAULT_PROJECT_ID).strip() or DEFAULT_PROJECT_ID
         existing = self._children.get(runtime_id)
         if existing is not None:
@@ -457,12 +469,6 @@ class HostSupervisor:
                 if existing.monitor is not None:
                     existing.monitor.cancel()
                 self._children.pop(runtime_id, None)
-
-        if not self._isolation_available():
-            logger.warning(
-                "Per-user uid isolation is unavailable on this platform (needs Linux + root). "
-                "Runtimes are environment-isolated only; do NOT treat this host as multi-tenant."
-            )
 
         uid = self._allocations.uid_for(user_id)
         project_dir = self._prepare_project_dir(user_id, resolved_project, uid)
@@ -780,7 +786,8 @@ class HostSupervisor:
         if message is None:
             return
         message_type = str(message.get("type") or "")
-        payload = message.get("payload") if isinstance(message.get("payload"), dict) else {}
+        raw_payload = message.get("payload")
+        payload = raw_payload if isinstance(raw_payload, dict) else {}
 
         if message_type == "provision":
             user_id = str(payload.get("userId") or "")

@@ -196,6 +196,54 @@ class RemoteRuntimeServerStateTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(client.writer.frames[0]["payload"]["approved"])
 
+    async def test_snapshot_replays_all_pending_approvals_and_excludes_resolved(self) -> None:
+        server = self._isolated_server()
+        for key in ("a", "b"):
+            server._approval_requests[key] = _ApprovalRequest(
+                future=asyncio.get_running_loop().create_future(),
+                created_at=datetime.now(timezone.utc),
+                payload={"description": key, "session_id": "session-1"},
+            )
+        snapshot = await server._build_state_payload()
+        self.assertEqual([p["request_id"] for p in snapshot["pending_approvals"]], ["a", "b"])
+        await server.resolve_approval_request("a", True)
+        snapshot = await server._build_state_payload()
+        self.assertEqual([p["request_id"] for p in snapshot["pending_approvals"]], ["b"])
+
+    async def test_conflicting_approval_response_does_not_override_first_decision(self) -> None:
+        server = self._isolated_server()
+        client = _FakeClient(authenticated=True)
+        server._clients[client.client_id] = client
+        future = asyncio.get_running_loop().create_future()
+        server._approval_requests["a"] = _ApprovalRequest(
+            future=future, created_at=datetime.now(timezone.utc), payload={},
+        )
+        self.assertTrue(await server.resolve_approval_request("a", True))
+        self.assertFalse(await server.resolve_approval_request("a", False))
+        self.assertTrue(future.result())
+        self.assertEqual(len(client.writer.frames), 1)
+        self.assertTrue(client.writer.frames[0]["payload"]["approved"])
+
+    async def test_remote_stale_response_cannot_preauthorize_future_request(self) -> None:
+        server = self._isolated_server()
+        client = _FakeClient(authenticated=True)
+        server._clients[client.client_id] = client
+        await server.handle_client_message(client, {
+            "type": "approval_response", "payload": {"request_id": "stale", "approved": True},
+        })
+        self.assertNotIn("stale", server._resolved_approval_requests)
+        self.assertFalse(client.writer.frames[-1]["payload"]["ok"])
+
+    async def test_approval_timeout_clears_replayed_request(self) -> None:
+        server = self._isolated_server()
+        client = _FakeClient(authenticated=True)
+        server._clients[client.client_id] = client
+        self.assertIsNone(await server.request_approval({"request_id": "a"}, timeout=0.01))
+        self.assertEqual((await server._build_state_payload())["pending_approvals"], [])
+        resolved = [f for f in client.writer.frames if f["type"] == "approval_resolved"]
+        self.assertEqual(len(resolved), 1)
+        self.assertFalse(resolved[0]["payload"]["approved"])
+
     async def test_connection_info_exposes_secure_link_fields(self) -> None:
         server = self._isolated_server()
         identity = load_or_create_tls_identity()

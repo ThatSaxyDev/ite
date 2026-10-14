@@ -20,8 +20,7 @@ Type=simple
 
 # Run as root on purpose. Per-user uid isolation (the boundary that stops one
 # tenant reading another's workspace) requires setuid, which needs root. As a
-# non-root user the supervisor degrades to environment isolation only and says
-# so loudly in the log.
+# non-root user the supervisor refuses to provision tenant runtimes.
 User=root
 Group=root
 
@@ -41,6 +40,9 @@ Environment=HOME=/home/kiishi
 # Absolute path to the entry point: systemd has no shell, so `ite` will not be
 # found on PATH (and root's PATH is minimal).
 #
+# Use the shared install in docs/vps-deployment-runbook.md.
+# The per-user install below describes the bundle layout only; tenant UIDs must
+# be able to traverse and execute the actual /opt/ite install.
 # This is the curl-install layout (`curl -fsSL https://ite.kiishi.space/install.sh | bash`):
 # it drops the standalone binary at <HOME>/.ite/app/ite/ite and puts a symlink at
 # <HOME>/.ite/bin/ite. Point ExecStart at the real binary, not the symlink:
@@ -49,7 +51,7 @@ Environment=HOME=/home/kiishi
 #
 # After re-running the installer you MUST `systemctl restart ite-remote`; the
 # old process keeps serving the deleted binaries until it is restarted.
-ExecStart=/home/kiishi/.ite/app/ite/ite remote serve
+ExecStart=/opt/ite/app/ite/ite remote serve
 
 # Restart on any exit, including a clean one, so the host stays online.
 Restart=always

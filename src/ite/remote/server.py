@@ -525,17 +525,17 @@ class RemoteRuntimeServer:
             except Exception:
                 pass
         self._clients.clear()
-        for request in self._approval_requests.values():
-            if not request.future.done():
-                request.future.cancel()
+        for approval_request in self._approval_requests.values():
+            if not approval_request.future.done():
+                approval_request.future.cancel()
         self._approval_requests.clear()
-        for request in self._plan_question_requests.values():
-            if not request.future.done():
-                request.future.cancel()
+        for question_request in self._plan_question_requests.values():
+            if not question_request.future.done():
+                question_request.future.cancel()
         self._plan_question_requests.clear()
-        for request in self._plan_ready_requests.values():
-            if not request.future.done():
-                request.future.cancel()
+        for ready_request in self._plan_ready_requests.values():
+            if not ready_request.future.done():
+                ready_request.future.cancel()
         self._plan_ready_requests.clear()
 
     def _detect_display_host(self) -> str:
@@ -665,16 +665,27 @@ class RemoteRuntimeServer:
             return None
         finally:
             self._approval_requests.pop(request_id, None)
+            if future.cancelled():
+                await self._broadcast("approval_resolved", {
+                    "request_id": request_id, "approved": False, "reason": "expired_or_cancelled",
+                })
+            await self.publish_state()
 
     async def resolve_approval_request(
         self,
         request_id: str,
         approved: bool,
+        *,
+        remember_if_missing: bool = True,
     ) -> bool:
         if not request_id:
             return False
         request = self._approval_requests.get(request_id)
         resolved = request is not None
+        if request is not None and request.future.done():
+            return False
+        if request is None and not remember_if_missing:
+            return False
         if request is None:
             self._resolved_approval_requests[request_id] = _ResolvedApprovalRequest(
                 approved=bool(approved),
@@ -712,6 +723,9 @@ class RemoteRuntimeServer:
             return None
         finally:
             self._plan_question_requests.pop(request_id, None)
+            if future.cancelled():
+                await self._broadcast("plan_question_resolved", {"request_id": request_id, "answered": False})
+            await self.publish_state()
 
     async def resolve_plan_question_request(
         self,
@@ -719,7 +733,7 @@ class RemoteRuntimeServer:
         answer: dict[str, Any],
     ) -> bool:
         request = self._plan_question_requests.get(request_id)
-        if request is None:
+        if request is None or request.future.done():
             return False
         if not request.future.done():
             request.future.set_result(answer)
@@ -758,6 +772,9 @@ class RemoteRuntimeServer:
             return None
         finally:
             self._plan_ready_requests.pop(request_id, None)
+            if future.cancelled():
+                await self._broadcast("plan_ready_resolved", {"request_id": request_id, "approved": False})
+            await self.publish_state()
 
     async def resolve_plan_ready_request(
         self,
@@ -765,7 +782,7 @@ class RemoteRuntimeServer:
         approved: bool,
     ) -> bool:
         request = self._plan_ready_requests.get(request_id)
-        if request is None:
+        if request is None or request.future.done():
             return False
         if not request.future.done():
             request.future.set_result(bool(approved))
@@ -783,15 +800,22 @@ class RemoteRuntimeServer:
             payload.setdefault("server", self.connection_info())
             payload.setdefault("timestamp", utc_now_iso())
             pending_plan_question = None
-            if self._plan_question_requests:
-                request_id, request = next(iter(self._plan_question_requests.items()))
+            pending_questions = [(key, value) for key, value in self._plan_question_requests.items() if not value.future.done()]
+            if pending_questions:
+                request_id, request = pending_questions[0]
                 pending_plan_question = json_safe(request.payload)
                 pending_plan_question["request_id"] = request_id
             pending_plan_ready = None
-            if self._plan_ready_requests:
-                request_id, request = next(iter(self._plan_ready_requests.items()))
-                pending_plan_ready = json_safe(request.payload)
+            pending_ready = [(key, value) for key, value in self._plan_ready_requests.items() if not value.future.done()]
+            if pending_ready:
+                request_id, ready_request = pending_ready[0]
+                pending_plan_ready = json_safe(ready_request.payload)
                 pending_plan_ready["request_id"] = request_id
+            payload["pending_approvals"] = [
+                {**json_safe(request.payload), "request_id": request_id}
+                for request_id, request in self._approval_requests.items()
+                if not request.future.done()
+            ]
             payload["pending_plan_question"] = pending_plan_question
             payload["pending_plan_ready"] = pending_plan_ready
         return payload
@@ -1159,7 +1183,9 @@ class RemoteRuntimeServer:
         if msg_type == "approval_response":
             approval_id = str(payload.get("request_id") or "").strip()
             approved = bool(payload.get("approved"))
-            resolved = await self.resolve_approval_request(approval_id, approved)
+            resolved = await self.resolve_approval_request(
+                approval_id, approved, remember_if_missing=False,
+            )
             if not resolved:
                 await self._send(
                     client,
@@ -1178,7 +1204,7 @@ class RemoteRuntimeServer:
         if msg_type == "plan_question_response":
             question_id = str(payload.get("request_id") or "").strip()
             request = self._plan_question_requests.get(question_id)
-            if request is None:
+            if request is None or request.future.done():
                 await self._send(
                     client,
                     "command_ack",
@@ -1211,8 +1237,8 @@ class RemoteRuntimeServer:
             return
         if msg_type == "plan_ready_response":
             prompt_id = str(payload.get("request_id") or "").strip()
-            request = self._plan_ready_requests.get(prompt_id)
-            if request is None:
+            ready_request = self._plan_ready_requests.get(prompt_id)
+            if ready_request is None or ready_request.future.done():
                 await self._send(
                     client,
                     "command_ack",
@@ -1221,8 +1247,8 @@ class RemoteRuntimeServer:
                 )
                 return
             approved = bool(payload.get("approved"))
-            if not request.future.done():
-                request.future.set_result(approved)
+            if not ready_request.future.done():
+                ready_request.future.set_result(approved)
             await self._broadcast(
                 "plan_ready_resolved",
                 {"request_id": prompt_id, "approved": approved},
@@ -1263,12 +1289,12 @@ class RemoteRuntimeServer:
             except Exception:
                 stale_clients.append(client.client_id)
         for client_id in stale_clients:
-            client = self._clients.pop(client_id, None)
-            if client is None:
+            stale_client = self._clients.pop(client_id, None)
+            if stale_client is None:
                 continue
             try:
-                client.writer.close()
-                await client.writer.wait_closed()
+                stale_client.writer.close()
+                await stale_client.writer.wait_closed()
             except Exception:
                 pass
 
