@@ -65,7 +65,7 @@ jobs:
             os: macos-latest
             archive_ext: tar.gz
           - target: darwin-x64
-            os: macos-14
+            os: macos-15-intel
             archive_ext: tar.gz
           - target: linux-x64
             os: ubuntu-latest
