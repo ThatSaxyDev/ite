@@ -744,7 +744,7 @@ class CloudMixin:
         if install_method == "installer":
             command = (
                 str(getattr(notice, "installer_command", "") or "").strip()
-                or "curl -fsSL https://ite.kiishi.space/install.sh | bash"
+                or "curl -fsSL https://ite.kiishi.live/install.sh | bash"
             )
         elif install_method == "uv":
             command = (

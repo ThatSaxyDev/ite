@@ -4040,7 +4040,7 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
         if install_method == "installer":
             command = (
                 str(getattr(notice, "installer_command", "") or "").strip()
-                or "curl -fsSL https://ite.kiishi.space/install.sh | bash"
+                or "curl -fsSL https://ite.kiishi.live/install.sh | bash"
             )
         elif install_method == "uv":
             command = (
@@ -4622,13 +4622,13 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
             return
         if self._account_plan_is_pro:
             return
-        opened = webbrowser.open("https://ite.kiishi.space/pricing")
+        opened = webbrowser.open("https://ite.kiishi.live/pricing")
         if opened:
             self.post_notice("Pricing", "Opened iTE Pro pricing in your browser.")
         else:
             self.post_notice(
                 "Pricing",
-                "Open https://ite.kiishi.space/pricing to start iTE Pro.",
+                "Open https://ite.kiishi.live/pricing to start iTE Pro.",
             )
 
     @on(events.Click, "#composer-send-control")
@@ -8904,7 +8904,7 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
 
     async def _post_no_model_selected_guidance(self) -> None:
         body = (
-            "- Subscribe to [iTE Pro](https://ite.kiishi.space/pricing) to use bundled cloud models when your plan includes them.\n"
+            "- Subscribe to [iTE Pro](https://ite.kiishi.live/pricing) to use bundled cloud models when your plan includes them.\n"
             "- Run `/setup` to add local Ollama, OpenRouter, or another OpenAI-compatible provider."
         )
         await self.add_assistant_card(

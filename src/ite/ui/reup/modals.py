@@ -1181,7 +1181,7 @@ class ModelPickerModal(ModalScreen[dict[str, Any] | None]):
     @staticmethod
     def _empty_models_message() -> str:
         return (
-            "No models available. Visit https://ite.kiishi.space/pricing to start "
+            "No models available. Visit https://ite.kiishi.live/pricing to start "
             "iTE Pro for bundled cloud models, or run /setup to connect Ollama, "
             "OpenRouter, or another OpenAI-compatible provider."
         )

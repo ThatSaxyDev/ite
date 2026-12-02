@@ -60,7 +60,7 @@ class ToolNarrativeTests(unittest.TestCase):
         self.assertEqual(
             describe_tool_activity(
                 "chrome-devtools__navigate_page",
-                {"url": "https://ite.kiishi.space"},
+                {"url": "https://ite.kiishi.live"},
                 {"mcp_server": "chrome-devtools", "mcp_tool": "navigate_page"},
                 stage="start",
             ),
@@ -69,7 +69,7 @@ class ToolNarrativeTests(unittest.TestCase):
         self.assertEqual(
             describe_tool_activity(
                 "chrome-devtools__navigate_page",
-                {"url": "https://ite.kiishi.space"},
+                {"url": "https://ite.kiishi.live"},
                 {"mcp_server": "chrome-devtools", "mcp_tool": "navigate_page"},
                 stage="complete",
                 success=True,

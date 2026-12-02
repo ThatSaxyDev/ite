@@ -894,13 +894,13 @@ class ComposerMixin:
             return
         if self._account_plan_is_pro:
             return
-        opened = webbrowser.open("https://ite.kiishi.space/pricing")
+        opened = webbrowser.open("https://ite.kiishi.live/pricing")
         if opened:
             self.post_notice("Pricing", "Opened iTE Pro pricing in your browser.")
         else:
             self.post_notice(
                 "Pricing",
-                "Open https://ite.kiishi.space/pricing to start iTE Pro.",
+                "Open https://ite.kiishi.live/pricing to start iTE Pro.",
             )
 
     @on(events.Click, "#composer-send-control")
@@ -1808,7 +1808,7 @@ class ComposerMixin:
 
     async def _post_no_model_selected_guidance(self) -> None:
         body = (
-            "- Subscribe to [iTE Pro](https://ite.kiishi.space/pricing) to use bundled cloud models when your plan includes them.\n"
+            "- Subscribe to [iTE Pro](https://ite.kiishi.live/pricing) to use bundled cloud models when your plan includes them.\n"
             "- Run `/setup` to add local Ollama, OpenRouter, or another OpenAI-compatible provider."
         )
         await self.add_assistant_card(

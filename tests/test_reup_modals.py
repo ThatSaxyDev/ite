@@ -207,10 +207,10 @@ class ModelPickerModalTests(unittest.IsolatedAsyncioTestCase):
             help_text = pilot.app.screen.query_one("#model-picker-help", Static)
             refresh = pilot.app.screen.query_one("#model-picker-refresh", Label)
 
-            self.assertIn("https://ite.kiishi.space/pricing", self._widget_text(help_text))
+            self.assertIn("https://ite.kiishi.live/pricing", self._widget_text(help_text))
             self.assertIn("/setup", self._widget_text(help_text))
             self.assertEqual(self._widget_text(refresh), "0 models")
-            self.assertNotIn("https://ite.kiishi.space/pricing", self._widget_text(refresh))
+            self.assertNotIn("https://ite.kiishi.live/pricing", self._widget_text(refresh))
             self.assertNotIn("/setup", self._widget_text(refresh))
 
     def test_model_count_label_pluralizes_model(self) -> None:

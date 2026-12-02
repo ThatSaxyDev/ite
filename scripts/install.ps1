@@ -1,5 +1,5 @@
 # iTE One-Shot Installer (Windows PowerShell)
-#   irm https://ite.kiishi.space/install.ps1 | iex
+#   irm https://ite.kiishi.live/install.ps1 | iex
 #
 # Detects architecture, downloads the correct standalone iTE runtime,
 # verifies the checksum, and installs to %LOCALAPPDATA%\iTE\bin\ite.exe.
@@ -16,7 +16,7 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
 # ── Configuration ────────────────────────────────────────────
-$ManifestUrl = if ($env:ITE_INSTALL_MANIFEST_URL) { $env:ITE_INSTALL_MANIFEST_URL } else { "https://ite.kiishi.space/releases/manifest.json" }
+$ManifestUrl = if ($env:ITE_INSTALL_MANIFEST_URL) { $env:ITE_INSTALL_MANIFEST_URL } else { "https://ite.kiishi.live/releases/manifest.json" }
 $ManagedRoot = if ($env:ITE_INSTALL_DIR) { $env:ITE_INSTALL_DIR } else { "$env:LOCALAPPDATA\iTE" }
 $BinDir = "$ManagedRoot\bin"
 $ExePath = "$BinDir\ite.exe"

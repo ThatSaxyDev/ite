@@ -578,7 +578,7 @@ class MCPUiRenderingTests(unittest.TestCase):
             tool_name="chrome-devtools__take_snapshot",
             payload_text=(
                 "Pages\n\n"
-                "1: https://ite.kiishi.space/\n\n"
+                "1: https://ite.kiishi.live/\n\n"
                 "Latest page snapshot\n\n"
                 'uid=1_0 RootWebArea "iTE - Coming Soon"'
             ),

@@ -97,16 +97,16 @@ def _run_upgrade() -> None:
         cmd = [
             "powershell",
             "-Command",
-            "irm https://ite.kiishi.space/install.ps1 | iex",
+            "irm https://ite.kiishi.live/install.ps1 | iex",
         ]
         console.print(f"[dim]Running: {' '.join(cmd)}[/dim]")
         result = subprocess.run(cmd)
     else:
         console.print(
-            "[dim]Running: curl -fsSL https://ite.kiishi.space/install.sh | bash[/dim]"
+            "[dim]Running: curl -fsSL https://ite.kiishi.live/install.sh | bash[/dim]"
         )
         curl_proc = subprocess.Popen(
-            ["curl", "-fsSL", "https://ite.kiishi.space/install.sh"],
+            ["curl", "-fsSL", "https://ite.kiishi.live/install.sh"],
             stdout=subprocess.PIPE,
         )
         result = subprocess.run(["bash"], stdin=curl_proc.stdout)

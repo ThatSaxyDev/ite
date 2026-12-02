@@ -94,8 +94,8 @@ print_deploy_instructions() {
     echo "  Netlify will auto-deploy."
     echo ""
     echo "  ── Verify ─────────────────────────────────────"
-    echo "  curl -fsSL https://ite.kiishi.space/install.sh | head -5"
-    echo "  curl -fsSL https://ite.kiishi.space/releases/manifest.json | python3 -m json.tool"
+    echo "  curl -fsSL https://ite.kiishi.live/install.sh | head -5"
+    echo "  curl -fsSL https://ite.kiishi.live/releases/manifest.json | python3 -m json.tool"
     echo ""
 }
 

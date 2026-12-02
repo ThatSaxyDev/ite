@@ -131,7 +131,7 @@ class FooterLink(Static):
 class AppFooter(Vertical):
     """Compact author, product, and social links shared across app surfaces."""
 
-    PORTFOLIO_URL = "https://kiishi.space"
+    PORTFOLIO_URL = "https://kiishi.live"
     GITHUB_URL = "https://github.com/ThatSaxyDev/ite"
     LINKEDIN_URL = "https://www.linkedin.com/in/david-dedeke-382915281"
     ITE_X_URL = "https://x.com/itetheagent"
@@ -455,13 +455,13 @@ class SettingsPanel(Widget):
 
     @on(Button.Pressed, "#settings-plan-action")
     def _on_plan_action_pressed(self, _event: Button.Pressed) -> None:
-        opened = webbrowser.open("https://ite.kiishi.space/pricing")
+        opened = webbrowser.open("https://ite.kiishi.live/pricing")
         if opened:
             self.app.post_notice("Pricing", "Opened iTE Pro pricing in your browser.")
         else:
             self.app.post_notice(
                 "Pricing",
-                "Open https://ite.kiishi.space/pricing to start iTE Pro.",
+                "Open https://ite.kiishi.live/pricing to start iTE Pro.",
             )
 
     @on(Button.Pressed, "#settings-sign-in")

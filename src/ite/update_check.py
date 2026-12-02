@@ -198,7 +198,7 @@ def _coerce_notice(payload: dict[str, Any], local_version: str) -> RuntimeUpdate
     if detect_install_method() == "uv":
         default_upgrade = "uv tool upgrade ite-agent"
     upgrade = str(payload.get("upgradeCommand") or default_upgrade).strip()
-    installer = str(payload.get("installerCommand") or "curl -fsSL https://ite.kiishi.space/install.sh | bash").strip()
+    installer = str(payload.get("installerCommand") or "curl -fsSL https://ite.kiishi.live/install.sh | bash").strip()
     release_url = str(payload.get("releaseUrl") or "").strip() or None
 
     return RuntimeUpdateNotice(
@@ -207,7 +207,7 @@ def _coerce_notice(payload: dict[str, Any], local_version: str) -> RuntimeUpdate
         title=title,
         message=message,
         upgrade_command=upgrade or "pipx upgrade ite-agent",
-        installer_command=installer or "curl -fsSL https://ite.kiishi.space/install.sh | bash",
+        installer_command=installer or "curl -fsSL https://ite.kiishi.live/install.sh | bash",
         release_url=release_url,
         update_required=required,
         current_version=local_version,

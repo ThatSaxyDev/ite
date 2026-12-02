@@ -213,7 +213,7 @@ class ReupStartupTests(unittest.TestCase):
                 title="Update available",
                 message="",
                 upgrade_command="pipx upgrade ite-agent",
-                installer_command="curl -fsSL https://ite.kiishi.space/install.sh | sh",
+                installer_command="curl -fsSL https://ite.kiishi.live/install.sh | sh",
                 release_url=None,
                 update_required=False,
             )
@@ -243,7 +243,7 @@ class ReupStartupTests(unittest.TestCase):
                 title="Update available",
                 message="",
                 upgrade_command="pipx upgrade ite-agent",
-                installer_command="curl -fsSL https://ite.kiishi.space/install.sh | sh",
+                installer_command="curl -fsSL https://ite.kiishi.live/install.sh | sh",
                 release_url=None,
                 update_required=False,
             )
@@ -833,7 +833,7 @@ class ReupStartupTests(unittest.TestCase):
         ):
             app.on_plan_badge_click(event)  # type: ignore[arg-type]
 
-        open_url.assert_called_once_with("https://ite.kiishi.space/pricing")
+        open_url.assert_called_once_with("https://ite.kiishi.live/pricing")
         post_notice.assert_called_once()
         self.assertTrue(event.stopped)
 

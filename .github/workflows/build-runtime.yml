@@ -170,7 +170,7 @@ jobs:
           ### One-command install
 
           \`\`\`bash
-          curl -fsSL https://ite.kiishi.space/install.sh | bash
+          curl -fsSL https://ite.kiishi.live/install.sh | bash
           \`\`\`
 
           ### Artifacts
@@ -194,9 +194,9 @@ jobs:
 
           cd /tmp/cloud-web
           git config user.name "ite-ci"
-          git config user.email "ci@ite.kiishi.space"
+          git config user.email "ci@ite.kiishi.live"
           git add public/releases/manifest.json
           git commit -m "release: v${VERSION} manifest" || echo "No changes to commit"
           git push origin HEAD:revert/render
 
-          echo "Manifest deployed. Live at: https://ite.kiishi.space/releases/manifest.json"
+          echo "Manifest deployed. Live at: https://ite.kiishi.live/releases/manifest.json"

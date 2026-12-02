@@ -1088,7 +1088,7 @@ class ReupCommandPaletteTests(unittest.TestCase):
             self.assertEqual(prompt.text, "hello")
             add_card.assert_awaited_once()
             self.assertEqual(add_card.call_args.args[0], "Select a model")
-            self.assertIn("https://ite.kiishi.space/pricing", markdown_calls[0])
+            self.assertIn("https://ite.kiishi.live/pricing", markdown_calls[0])
             self.assertIn("/setup", markdown_calls[0])
             run_worker.assert_not_called()
 
@@ -1139,7 +1139,7 @@ class ReupCommandPaletteTests(unittest.TestCase):
 
             self.assertEqual(prompt.text, "hello")
             add_card.assert_awaited_once()
-            self.assertIn("https://ite.kiishi.space/pricing", markdown_calls[0])
+            self.assertIn("https://ite.kiishi.live/pricing", markdown_calls[0])
             self.assertIn("/setup", markdown_calls[0])
             run_worker.assert_not_called()
 

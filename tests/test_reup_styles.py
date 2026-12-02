@@ -74,7 +74,7 @@ def test_signed_out_footer_uses_the_shared_credit_component() -> None:
 
             assert footer.styles.dock == "bottom"
             assert [link.url for link in links] == [
-                "https://kiishi.space",
+                "https://kiishi.live",
                 "https://github.com/ThatSaxyDev/ite",
                 "https://www.linkedin.com/in/david-dedeke-382915281",
                 "https://x.com/itetheagent",

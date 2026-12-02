@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # iTE One-Shot Installer
-#   curl -fsSL https://ite.kiishi.space/install.sh | bash
+#   curl -fsSL https://ite.kiishi.live/install.sh | bash
 #
 # Detects OS/arch, downloads the correct standalone iTE runtime,
 # verifies the checksum, and installs to ~/.ite/bin/ite.
@@ -14,7 +14,7 @@
 set -euo pipefail
 
 # ── Configuration ────────────────────────────────────────────
-ITE_MANIFEST_URL="${ITE_INSTALL_MANIFEST_URL:-https://ite.kiishi.space/releases/manifest.json}"
+ITE_MANIFEST_URL="${ITE_INSTALL_MANIFEST_URL:-https://ite.kiishi.live/releases/manifest.json}"
 ITE_MANAGED_ROOT="${ITE_INSTALL_DIR:-$HOME/.ite}"
 ITE_APP_DIR="${ITE_MANAGED_ROOT}/app"
 ITE_BIN_DIR="${ITE_MANAGED_ROOT}/bin"
