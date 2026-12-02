@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import os
 import socket
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -16,10 +17,14 @@ from platformdirs import user_data_dir
 
 
 def remote_storage_dir() -> Path:
-    candidates = [
-        Path(user_data_dir("ite-agent", "iTE")) / "remote_bridge",
-        Path(tempfile.gettempdir()) / "ite-agent" / "remote_bridge",
-    ]
+    override = os.environ.get("ITE_STATE_DIR", "").strip()
+    if override:
+        candidates = [Path(override).expanduser() / "remote_bridge"]
+    else:
+        candidates = [
+            Path(user_data_dir("ite-agent", "iTE")) / "remote_bridge",
+            Path(tempfile.gettempdir()) / "ite-agent" / "remote_bridge",
+        ]
     for directory in candidates:
         try:
             directory.mkdir(parents=True, exist_ok=True)

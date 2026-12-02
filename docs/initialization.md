@@ -44,7 +44,7 @@ Configure these settings in `.ite/config.toml` or `~/.ite/config.toml`:
 ```toml
 init_max_turns = 40
 init_timeout_seconds = 600
-agents_max_bytes = 32768
+agents_max_bytes = 262144
 ```
 
 `init_max_turns` limits model/tool cycles per investigation attempt, rather than

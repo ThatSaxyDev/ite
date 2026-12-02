@@ -50,6 +50,7 @@ def _load_runtime_config(
     model: str | None,
     api_key: str | None,
     base_url: str | None,
+    extra_roots: tuple[Path, ...] = (),
 ) -> Config:
     ensure_workspace_layout(workspace_dir)
     try:
@@ -64,6 +65,18 @@ def _load_runtime_config(
         config.base_url = base_url
     if model:
         config.model.name = model
+    if extra_roots:
+        # A project is more than one folder. Every folder is a boundary the
+        # agent may work in, exactly like the primary one.
+        allowed = list(config.sandbox.allowed_paths)
+        seen = {Path(item).resolve() for item in allowed}
+        for root in extra_roots:
+            resolved = Path(root).resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                allowed.append(resolved)
+        config.sandbox.allowed_paths = allowed
+    config.project_roots = [Path(workspace_dir).resolve(), *extra_roots]
     return config
 
 
@@ -191,6 +204,183 @@ def mcp_group() -> None:
 @main.group("remote")
 def remote_group() -> None:
     """Run iTE as a cloud runtime for the mobile app."""
+
+
+@main.command("serve")
+@click.option(
+    "--port",
+    type=int,
+    default=8137,
+    show_default=True,
+    help="Loopback port to bind. 0 picks a free port.",
+)
+@click.option(
+    "--resume",
+    is_flag=True,
+    help="Resume the most recent session saved for this workspace.",
+)
+@click.option(
+    "--session",
+    "session_id",
+    default=None,
+    help="Resume a specific saved session by id.",
+)
+@click.option(
+    "--exit-with-parent",
+    "exit_with_parent",
+    is_flag=True,
+    help="Stop when the process that launched this one exits. Used by the desktop app.",
+)
+@click.option(
+    "--root",
+    "roots",
+    multiple=True,
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    help="A folder in this project. Repeat to add more; the first is the primary.",
+)
+@click.option(
+    "--project-id",
+    "project_id",
+    default="",
+    help="Stable id of the project this runtime serves. Used by the desktop app.",
+)
+@click.option(
+    "--project-name",
+    "project_name",
+    default="",
+    help="Display name of the project this runtime serves.",
+)
+@click.pass_context
+def serve(
+    ctx: click.Context,
+    port: int,
+    resume: bool,
+    session_id: str | None,
+    exit_with_parent: bool,
+    roots: tuple[Path, ...],
+    project_id: str,
+    project_name: str,
+) -> None:
+    """Run iTE headless for local clients such as the desktop app.
+
+    Writes a `local.json` descriptor beside the runtime bridge state so a client
+    can discover the port, pair code, and TLS fingerprint without configuration.
+    """
+    import asyncio
+    import os
+    import signal
+
+    from ite.remote.descriptor import (
+        remove_runtime_descriptor,
+        write_runtime_descriptor,
+    )
+    from ite.remote.host import HeadlessRuntimeHost
+
+    explicit_roots = tuple(Path(item).resolve() for item in roots)
+    fallback_dir = Path(ctx.obj.get("workspace_dir") or Path.cwd())
+    workspace_dir = explicit_roots[0] if explicit_roots else fallback_dir
+    project_roots = explicit_roots or (workspace_dir,)
+    config = _load_runtime_config(
+        workspace_dir=workspace_dir,
+        model=ctx.obj.get("model"),
+        api_key=ctx.obj.get("api_key"),
+        base_url=ctx.obj.get("base_url"),
+        extra_roots=project_roots[1:],
+    )
+
+    async def allow_local_client() -> bool:
+        return True
+
+    async def run() -> None:
+        host = HeadlessRuntimeHost.create(
+            cwd=workspace_dir,
+            config=config,
+            access_checker=allow_local_client,
+            roots=project_roots,
+            project_id=project_id,
+            project_name=project_name,
+        )
+        if resume or session_id:
+            try:
+                restored = await host.restore_session(session_id)
+            except Exception as exc:  # noqa: BLE001 - reported, then start fresh
+                console.print(f"[yellow]Could not resume session:[/yellow] {exc}")
+                restored = False
+            if restored:
+                active = host.session
+                console.print(
+                    f"[dim]resumed {getattr(active, 'session_id', '')}[/dim]"
+                )
+            else:
+                console.print(
+                    "[yellow]No saved session matched; starting a new one.[/yellow]"
+                )
+        server = await host.start(transport="direct")
+        info = await server.start_local(port=port)
+        descriptor = write_runtime_descriptor(
+            info,
+            workspace=workspace_dir,
+            roots=project_roots,
+            project_id=project_id,
+            project_name=project_name,
+        )
+
+        console.print(f"[bold green]iTE serving[/bold green] {workspace_dir}")
+        if len(project_roots) > 1:
+            for extra in project_roots[1:]:
+                console.print(f"  root  : {extra}")
+        console.print(f"  socket: 127.0.0.1:{info['port']}")
+        console.print(f"  pair  : {info['pair_code']}")
+        console.print(f"  file  : {descriptor}")
+
+        async def refresh_descriptor() -> None:
+            # The pair code rotates on expiry; keep the file truthful.
+            while True:
+                await asyncio.sleep(30)
+                try:
+                    write_runtime_descriptor(
+                        server.connection_info(),
+                        workspace=workspace_dir,
+                        roots=project_roots,
+                        project_id=project_id,
+                        project_name=project_name,
+                    )
+                except Exception:
+                    pass
+
+        async def watch_parent() -> None:
+            # A Finder-launched app cannot reap us, so exit when it goes away
+            # instead of leaving a runtime holding the port.
+            parent = os.getppid()
+            while True:
+                await asyncio.sleep(1.0)
+                if os.getppid() != parent:
+                    stop_event.set()
+                    return
+
+        refresher = asyncio.create_task(refresh_descriptor())
+        stop_event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, stop_event.set)
+            except NotImplementedError:
+                pass
+        if exit_with_parent:
+            asyncio.create_task(watch_parent())
+        try:
+            await stop_event.wait()
+        finally:
+            refresher.cancel()
+            await server.stop(reason="serve_stopped", message="iTE serve stopped.")
+            await host.shutdown()
+            remove_runtime_descriptor()
+            console.print("[dim]Stopped.[/dim]")
+
+    try:
+        asyncio.run(run())
+    except KeyboardInterrupt:
+        pass
 
 
 @remote_group.group("host")

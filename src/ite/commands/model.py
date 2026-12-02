@@ -97,10 +97,6 @@ async def cmd_config(ctx: CommandContext, args: list[str]) -> None:
         Text(ctx.config.approval.value, style="info"),
     )
     config_table.add_row(
-        Text("Max Turns", style="muted"),
-        Text(str(ctx.config.max_turns), style="info"),
-    )
-    config_table.add_row(
         Text("Hooks Enabled", style="muted"),
         Text(str(ctx.config.hooks_enabled), style="info"),
     )

@@ -24,6 +24,7 @@ from ite.safety.approval import ApprovalManager
 from ite.skills import SkillDefinition, SkillManager, SkillTrustManager
 from ite.tools.builtin.goal_outcome import GoalOutcomeTool
 from ite.tools.builtin.goal_progress import GoalProgressTool
+from ite.tools.builtin.fork_session import ForkSessionTool
 from ite.tools.builtin.memory import MemoryTool
 from ite.tools.builtin.skills import SkillsTool
 from ite.tools.builtin.subagent_runtime_tools import (
@@ -99,6 +100,7 @@ class Session:
         self.approval_manager = ApprovalManager(
             self.config.approval,
             self.config.cwd,
+            roots=tuple(self.config.project_roots) or (self.config.cwd,),
         )
         self.loop_detector = LoopDetector()
         self.hook_system = HookSystem(self.config)
@@ -123,6 +125,7 @@ class Session:
         self.execution_seed_ids: list[str] = []
         self.goal_state: GoalState | None = None
         self.goal_history: list[dict[str, Any]] = []
+        self.pending_fork_session_id: str | None = None
         self.pending_attachment_paths: list[str] = []
         self.change_history = ChangeHistory(self.config.cwd)
         self.runtime_status = RuntimeStatus()
@@ -394,6 +397,9 @@ class Session:
         tool = self.tool_registry.get("goal_progress")
         if isinstance(tool, GoalProgressTool):
             tool.set_session(self)
+        fork_tool = self.tool_registry.get("fork_session")
+        if isinstance(fork_tool, ForkSessionTool):
+            fork_tool.set_session(self)
 
     def _sync_skills_tool_session(self) -> None:
         tool = self.tool_registry.get("skills")
@@ -622,7 +628,7 @@ class Session:
             return text[:limit].rsplit(" ", 1)[0].strip() or text[:limit].strip()
         return text
 
-    def snapshot_kwargs(self, *, workspace_path: str) -> dict[str, Any]:
+    def snapshot_kwargs(self, *, workspace_path: str, project_id: str = "") -> dict[str, Any]:
         self.session_memory_manager.refresh_from_session(self)
         return {
             "session_id": self.session_id,
@@ -634,6 +640,7 @@ class Session:
             "name_failed_attempts": self.name_failed_attempts,
             "name_context_hash": self.name_context_hash,
             "workspace_path": workspace_path,
+            "project_id": project_id or None,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "turn_count": self.turn_count,
@@ -655,6 +662,70 @@ class Session:
             "change_history_state": self.export_change_history_state(),
             "subagent_runtime_state": self.export_subagent_runtime_state(),
         }
+
+    async def build_handoff_snapshot(
+        self, *, workspace_path: str
+    ) -> tuple[Any | None, str | None]:
+        """Summarise this session into the opening message of a new one.
+
+        The new session starts with a single user message: a brief written so a
+        fresh agent can continue the work without the full transcript. The
+        parent session is left untouched. Returns ``(snapshot, None)`` on
+        success, or ``(None, reason)`` when the brief could not be produced.
+        """
+        from ite.agent.session_manager import SessionSnapshot
+        from ite.prompts.system import get_handoff_prompt
+
+        if self.turn_count == 0 and self.context_manager.message_count == 0:
+            return None, "There is nothing to carry over yet."
+
+        handoff, _usage = await self.chat_compactor.compact(
+            self.context_manager, prompt=get_handoff_prompt()
+        )
+        if not handoff or not handoff.strip():
+            return (
+                None,
+                self.chat_compactor.last_error
+                or "Could not summarise this session.",
+            )
+
+        now = datetime.now()
+        kwargs = self.snapshot_kwargs(workspace_path=workspace_path)
+        parent_name = str(self.name or "").strip()
+        kwargs.update(
+            session_id=str(uuid.uuid4()),
+            name=(
+                f"{parent_name} (continued)"
+                if parent_name
+                else "Continued session"
+            ),
+            name_source="fork",
+            name_locked=True,
+            name_last_generated_turn=0,
+            name_last_attempt_turn=0,
+            name_failed_attempts=0,
+            name_context_hash=None,
+            parent_session_id=self.session_id,
+            created_at=now,
+            updated_at=now,
+            turn_count=0,
+            total_usage=TokenUsage(),
+            # The brief is the whole starting point; no raw history is carried.
+            messages=[{"role": "user", "content": handoff.strip()}],
+            transcript_state=None,
+            plan_mode_enabled=False,
+            plan_phase="idle",
+            plan_questions_asked=0,
+            pending_plan_text=None,
+            active_plan_text=None,
+            active_skills=None,
+            todos_state=None,
+            goal_state=None,
+            goal_history=[],
+            change_history_state=None,
+            subagent_runtime_state=None,
+        )
+        return SessionSnapshot(**kwargs), None
 
     def export_subagent_runtime_state(self) -> dict[str, Any]:
         return self.subagent_runtime.export_state()

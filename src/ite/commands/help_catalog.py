@@ -35,6 +35,8 @@ COMMAND_VARIANTS: dict[str, tuple[tuple[str, str], ...]] = {
                   ("--all", "Include sessions from other workspaces.")),
     "/compact": (("status", "Show context compaction status."),),
     "/rename": (("<name>", "Set the current session name."),),
+    "/fork": (("", "Summarise this conversation into a new session's opening message."),
+              ("--from <session-id>", "Summarise a saved session instead.")),
     "/init": (("--force", "Regenerate an existing AGENTS.md."),),
     "/undo": (("--force", "Undo even when recorded files have changed since the operation."),),
     "/redo": (("--force", "Redo even when recorded files have changed since the operation."),),

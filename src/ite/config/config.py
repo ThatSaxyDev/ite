@@ -313,6 +313,9 @@ class IntegrationsConfig(BaseModel):
 class Config(BaseModel):
     model: ModelConfig = Field(default_factory=ModelConfig)
     cwd: Path = Field(default=Path.cwd())
+    # Folders that make up the open project. Empty means "just `cwd`", which is
+    # what the TUI uses; the desktop app fills this in per project.
+    project_roots: list[Path] = Field(default_factory=list)
     shell_environment: ShellEnvironmentPolicy = Field(
         default_factory=ShellEnvironmentPolicy
     )
@@ -350,9 +353,10 @@ class Config(BaseModel):
         return self
 
     max_turns: int = 100
+    continue_past_max_turns: bool = True
     init_max_turns: int = Field(default=40, ge=4, le=200)
     init_timeout_seconds: float = Field(default=600, ge=10, le=3600)
-    agents_max_bytes: int = Field(default=32 * 1024, ge=4096, le=2 * 1024 * 1024)
+    agents_max_bytes: int = Field(default=256 * 1024, ge=4096, le=8 * 1024 * 1024)
     mcp_servers: dict[str, MCPServerConfig] = Field(default_factory=dict)
 
     max_tool_output_tokens: int = 50_000

@@ -276,6 +276,78 @@ async def cmd_sessions(ctx: CommandContext, args: list[str]) -> None:
         )
 
 
+async def cmd_fork(ctx: CommandContext, args: list[str]) -> None:
+    """Continue this conversation in a new session via a written brief."""
+    source_id: str | None = None
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token in {"--from", "-f"} and index + 1 < len(args):
+            source_id = args[index + 1]
+            index += 2
+            continue
+        if token.startswith("--from="):
+            source_id = token.split("=", 1)[1]
+            index += 1
+            continue
+        index += 1
+
+    if source_id is None:
+        # Rich UI can prepare the brief and switch threads in place.
+        start_forked_thread = getattr(ctx.tui, "_start_forked_thread", None)
+        if callable(start_forked_thread):
+            await start_forked_thread()
+            return
+
+    session_manager = SessionManager()
+    source_session = ctx.agent.session
+    temporary_session = None
+
+    if source_id is not None:
+        saved = session_manager.load_session(source_id)
+        if saved is None:
+            ctx.console.print(
+                f"[error]Session not found:[/error] [bold]{source_id}[/bold]. "
+                "[dim]Run [green]/sessions[/green] to list saved sessions.[/dim]"
+            )
+            return
+        if saved.session_id == source_session.session_id:
+            source_session = ctx.agent.session
+        else:
+            temporary_session = Session(config=ctx.config)
+            await temporary_session.initialize()
+            if saved.transcript_state:
+                temporary_session.context_manager.restore_transcript_state(
+                    saved.transcript_state
+                )
+            else:
+                temporary_session.context_manager.set_messages(saved.messages)
+            temporary_session.turn_count = saved.turn_count
+            temporary_session.name = saved.name
+            source_session = temporary_session
+
+    try:
+        ctx.console.print("[dim]Preparing the handoff for a new session…[/dim]")
+        snapshot, error = await source_session.build_handoff_snapshot(
+            workspace_path=str(ctx.config.cwd.resolve())
+        )
+    finally:
+        if temporary_session is not None:
+            try:
+                await temporary_session.client.close()
+            except Exception:
+                pass
+
+    if snapshot is None:
+        ctx.console.print(
+            f"[error]Could not prepare the handoff:[/error] {error or 'unknown error'}"
+        )
+        return
+
+    session_manager.save_session(snapshot)
+    await _resume_session_by_id(ctx, snapshot.session_id)
+
+
 async def _resume_session_by_id(ctx: CommandContext, session_id: str) -> None:
     session_manager = SessionManager()
     snapshot = session_manager.load_session(session_id)
@@ -618,6 +690,12 @@ def register(registry: CommandRegistry) -> None:
     registry.register(Command(
         name="/rename", description="Rename the current session",
         handler=cmd_rename,
+    ))
+    registry.register(Command(
+        name="/fork",
+        description="Continue this conversation in a new session",
+        handler=cmd_fork,
+        aliases=["/continue"],
     ))
     # Checkpoint commands intentionally not registered for user-facing CLI.
     # Internal auto-checkpoint flow remains active.

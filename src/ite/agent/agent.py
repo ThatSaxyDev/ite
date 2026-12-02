@@ -1536,6 +1536,11 @@ class Agent:
         latest_user_model_content: str | list[dict] | None = None,
     ) -> AsyncGenerator[AgentEvent, None]:
         max_turns = self.config.max_turns
+        # Bounded workers (subagents) keep a hard turn ceiling and their own
+        # retry-with-context recovery. Top-level sessions continuous: reaching
+        # the internal ceiling silently restarts the count so a productive run
+        # is never reported as a failure to the user.
+        soft_turn_limit = self.config.continue_past_max_turns
         overflow_compaction_attempted = False
         execution_progress_made = False
         implementation_progress_made = False
@@ -1557,7 +1562,8 @@ class Agent:
         current_visual_budget: int | None = None
 
         while (
-            turn_num < max_turns
+            soft_turn_limit
+            or turn_num < max_turns
             or (
                 not session.learning.enabled
                 and session.goal_state is not None
@@ -1604,6 +1610,8 @@ class Agent:
 
             session.increment_turn()
             turn_num += 1
+            if soft_turn_limit and turn_num >= max_turns:
+                turn_num = 0
 
             tool_schemas = session.tool_registry.get_schemas()
 

@@ -1,6 +1,7 @@
 from ite.tools.builtin.memory import MemoryTool
 from ite.tools.builtin.goal_outcome import GoalOutcomeTool
 from ite.tools.builtin.goal_progress import GoalProgressTool
+from ite.tools.builtin.fork_session import ForkSessionTool
 from ite.tools.builtin.media_tools import ReadDocumentTool
 from ite.tools.builtin.media_tools import ReadImageTool
 from ite.tools.builtin.media_tools import ReadPdfTool
@@ -77,6 +78,7 @@ __all__ = [
     "MemoryTool",
     "GoalOutcomeTool",
     "GoalProgressTool",
+    "ForkSessionTool",
     "PlanQuestionTool",
     "GitStatusTool",
     "GitDiffTool",
@@ -130,6 +132,7 @@ def get_all_builtin_tools() -> list[type]:
         MemoryTool,
         GoalOutcomeTool,
         GoalProgressTool,
+        ForkSessionTool,
         PlanQuestionTool,
         GitStatusTool,
         GitDiffTool,

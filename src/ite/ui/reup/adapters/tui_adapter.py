@@ -89,6 +89,9 @@ class ReupTUIAdapter:
     async def _start_new_thread(self) -> None:
         await self._app.start_new_thread()
 
+    async def _start_forked_thread(self) -> None:
+        await self._app.start_forked_thread()
+
     async def _close_current_thread(self) -> None:
         await self._app.close_current_thread()
 

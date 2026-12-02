@@ -463,6 +463,14 @@ class RemoteRuntimeServer:
         self.regenerate_pair_code()
         return self.connection_info()
 
+    async def start_local(self, *, port: int = 0) -> dict[str, Any]:
+        """Bind the server to loopback for a client on the same machine.
+
+        The bind address alone puts the server in ``exposure_mode == "local"``.
+        Access policy stays with the caller's ``access_checker``.
+        """
+        return await self.start(host="127.0.0.1", port=port)
+
     async def stop(
         self,
         *,

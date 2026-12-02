@@ -506,6 +506,9 @@ MANDATORY DIRECTIVE FOR INITIALIZATION:
             min(4, self.config.init_max_turns) if is_init_revision
             else self.config.init_max_turns if is_init else self.definition.max_turns
         )
+        # Subagents stay bounded: their turn ceiling is a real budget, and the
+        # subagent runtime already retries with carried context on exhaustion.
+        config_dict["continue_past_max_turns"] = False
         if is_init:
             # Initialization only uses local read tools; reconnecting every MCP
             # server and running hooks adds unrelated startup work.

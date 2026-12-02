@@ -232,10 +232,21 @@ class ApprovalManager:
         confirmation_callback: (
             Callable[[ToolConfirmation], bool | Awaitable[bool]] | None
         ) = None,
+        roots: tuple[Path, ...] | list[Path] | None = None,
     ) -> None:
         self.approval_policy = approval_policy
         self.cwd = cwd
+        # A project can span several folders; an edit inside any of them is
+        # "inside the project" for auto-approval purposes.
+        self.roots = tuple(Path(item).resolve() for item in (roots or (cwd,)))
         self.confirmation_callback = confirmation_callback
+
+    def _is_in_project(self, path: Path) -> bool:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        return any(resolved.is_relative_to(root) for root in self.roots)
 
     def _assess_command_safety(self, command: str) -> ApprovalDecision:
         if self.approval_policy == ApprovalPolicy.YOLO:
@@ -302,9 +313,9 @@ class ApprovalManager:
             return ApprovalDecision.APPROVED
 
         if self.approval_policy == ApprovalPolicy.AUTO_EDIT:
-            # Auto-approve edits inside cwd, ask for outside
+            # Auto-approve edits inside the project, ask for outside
             for path in context.affected_paths:
-                if not path.is_relative_to(self.cwd):
+                if not self._is_in_project(path):
                     return ApprovalDecision.NEEDS_CONFIRMATION
             return ApprovalDecision.APPROVED
 
@@ -313,7 +324,7 @@ class ApprovalManager:
             and context.tool_name in AUTO_APPROVE_ON_REQUEST_IN_CWD_TOOLS
         ):
             for path in context.affected_paths:
-                if not path.is_relative_to(self.cwd):
+                if not self._is_in_project(path):
                     return ApprovalDecision.NEEDS_CONFIRMATION
             return ApprovalDecision.APPROVED
 

@@ -1120,6 +1120,60 @@ class ThreadsMixin:
         await self._broadcast_remote_state()
 
 
+    async def start_forked_thread(self) -> None:
+        """Continue this conversation in a new session via a written brief."""
+        await self.ensure_agent()
+        if not self.agent or not self.agent.session:
+            return
+
+        parent = self.agent.session
+        active_id = self._active_session_id()
+        if active_id and self._run_state(active_id).is_turn_running:
+            self.post_notice("Fork", "Wait for the current turn to finish first.")
+            return
+
+        self._set_loading_state("thinking", busy=True)
+        try:
+            snapshot, error = await parent.build_handoff_snapshot(
+                workspace_path=str(Path(self.config.cwd).resolve())
+            )
+        finally:
+            self._set_loading_state("idle", busy=False)
+
+        if snapshot is None:
+            self.post_notice("Fork", error or "Could not prepare the handoff.")
+            return
+
+        SessionManager().save_session(snapshot)
+        await self._resume_snapshot(snapshot)
+        self.post_notice(
+            "Fork",
+            f"Continued in a new thread ({snapshot.session_id[:8]}…)",
+        )
+
+    async def _apply_pending_session_fork(self, session_id: str) -> bool:
+        """Switch to a forked session requested by the fork_session tool."""
+        await self.ensure_agent()
+        if not self.agent or not self.agent.session:
+            return False
+        session = self.agent.session
+        target_id = getattr(session, "pending_fork_session_id", None)
+        if not target_id:
+            return False
+        session.pending_fork_session_id = None
+        if target_id == session_id:
+            return False
+        snapshot = SessionManager().load_session(target_id)
+        if snapshot is None:
+            self.post_notice("Fork", "Could not load the continued session.")
+            return False
+        await self._resume_snapshot(snapshot)
+        self.post_notice(
+            "Fork",
+            f"Continued in a new thread ({target_id[:8]}…)",
+        )
+        return True
+
     async def close_current_thread(self) -> None:
         await self.ensure_agent()
         if not self.agent or not self.agent.session:

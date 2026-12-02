@@ -42,6 +42,7 @@ TOOL_ICONS: dict[str, str] = {
     "memory": "\U0001f9e0",
     "goal_outcome": "\U0001f3af",
     "goal_progress": "\U0001f5fa\ufe0f",
+    "fork_session": "\U0001f500",
     "learn_progress": "\U0001f4d8",
     "shell": "\u25ab\ufe0f",
     "shell_start": "\u25ab\ufe0f",
@@ -198,6 +199,16 @@ def activity_title(
             "Preparing goal plan"
             if running
             else ("Goal plan recorded" if done else "Goal plan needs refinement")
+        )
+    if name == "fork_session":
+        return (
+            "Carrying this work forward"
+            if running
+            else (
+                "Ready to continue in a new session"
+                if done
+                else "Could not carry this over"
+            )
         )
     if name == "read_json":
         return "Reading JSON" if running else ("JSON loaded" if done else "JSON read failed")
@@ -981,6 +992,13 @@ def describe_tool_activity(
         if success:
             return f"Published current branch to {target}." if target else "Published current branch."
         return f"Failed to publish current branch to {target}." if target else "Failed to publish current branch."
+
+    if name == "fork_session":
+        if stage == "start":
+            return "Writing a starting brief so a new session can pick this up."
+        if success:
+            return "Prepared the opening message for your next session."
+        return "Could not prepare the handoff for a new session."
 
     if stage == "start":
         return f"Running tool `{name}`."

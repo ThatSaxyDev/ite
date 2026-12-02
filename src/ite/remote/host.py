@@ -15,6 +15,7 @@ from typing import Callable
 from ite.agent.agent import Agent
 from ite.agent.events import AgentEvent, AgentEventType
 from ite.agent.session import Session
+from ite.agent.session_manager import SessionManager, SessionSnapshot
 from ite.config.config import Config
 from ite.config.loader import ensure_workspace_layout, load_config
 from ite.remote.commands import is_slash_command, parse_command, run_headless_command
@@ -62,6 +63,9 @@ class HeadlessRuntimeHost:
 
     config: Config
     cwd: Path
+    roots: tuple[Path, ...] = ()
+    project_id: str = ""
+    project_name: str = ""
     session_provider: Any = None
     access_checker: Callable[[], Awaitable[bool]] | None = None
     _session: Session | None = field(default=None, init=False)
@@ -94,8 +98,14 @@ class HeadlessRuntimeHost:
         config: Config | None = None,
         session_provider: Any = None,
         access_checker: Callable[[], Awaitable[bool]] | None = None,
+        roots: tuple[Path, ...] | None = None,
+        project_id: str = "",
+        project_name: str = "",
     ) -> "HeadlessRuntimeHost":
         workspace = (cwd or Path.cwd()).resolve()
+        project_roots = tuple(Path(item).resolve() for item in (roots or (workspace,)))
+        if workspace not in project_roots:
+            project_roots = (workspace, *project_roots)
         ensure_workspace_layout(workspace)
         # An explicit config is used as-is. `ite remote child` loads the workspace
         # config, applies the model the cloud provisioned, and passes it here —
@@ -105,11 +115,14 @@ class HeadlessRuntimeHost:
         return cls(
             config=resolved_config,
             cwd=workspace,
+            roots=project_roots,
+            project_id=project_id,
+            project_name=project_name,
             session_provider=session_provider,
             access_checker=access_checker,
         )
 
-    async def start(self) -> RemoteRuntimeServer:
+    async def start(self, *, transport: str = "relay") -> RemoteRuntimeServer:
         if self._agent is None:
             await self._ensure_agent()
         server = RemoteRuntimeServer(
@@ -123,7 +136,7 @@ class HeadlessRuntimeHost:
             github_disconnect=self.github_disconnect,
             github_status=self.github_status,
             access_checker=self.access_checker or self._has_remote_access,
-            transport="relay",
+            transport=transport,
         )
         server.ensure_identity()
         self._server = server
@@ -139,10 +152,12 @@ class HeadlessRuntimeHost:
     def session(self) -> Session | None:
         return self._session
 
-    async def _ensure_agent(self) -> None:
+    async def _ensure_agent(self, snapshot: SessionSnapshot | None = None) -> None:
         if self._agent is not None:
             return
         session = Session(config=self.config, session_provider=self.session_provider)
+        if snapshot is not None:
+            self._apply_snapshot_metadata(session, snapshot)
         agent = Agent(
             config=self.config,
             session=session,
@@ -150,6 +165,8 @@ class HeadlessRuntimeHost:
             plan_question_callback=self.plan_question_callback,
         )
         await agent.__aenter__()
+        if snapshot is not None:
+            self._apply_snapshot_content(session, snapshot)
         self._session = agent.session
         self._agent = agent
 
@@ -188,6 +205,12 @@ class HeadlessRuntimeHost:
         run_state = self._run_state
         return {
             "app": {"name": "iTE", "surface": "cloud"},
+            "project": {
+                "id": self.project_id,
+                "name": self.project_name,
+                "roots": [str(root) for root in self.roots],
+                "primary": str(self.cwd),
+            },
             "current_session": {
                 "session_id": session_id,
                 "title": self._session_title(),
@@ -208,18 +231,7 @@ class HeadlessRuntimeHost:
                 # picker, a new thread). The client opens the matching modal.
                 "pending_command_ui": str(self._pending_command_ui or ""),
             },
-            "open_sessions": [
-                {
-                    "session_id": session_id,
-                    "title": self._session_title(),
-                    "turn_count": int(getattr(session, "turn_count", 0) or 0),
-                    "is_active": True,
-                    "workspace": str(self.cwd),
-                    "is_running": bool(run_state.is_turn_running),
-                }
-            ]
-            if session_id
-            else [],
+            "open_sessions": self._list_open_sessions(session_id, run_state),
             "transcript": transcript,
             "command_feed": list(self._command_feed),
             "change_feed": list(self._change_feed),
@@ -230,8 +242,170 @@ class HeadlessRuntimeHost:
         session = self._session
         if session is None:
             return "iTE Cloud Runtime"
-        title = str(getattr(session, "title", "") or "").strip()
+        title = str(getattr(session, "name", "") or "").strip()
         return title or self.cwd.name or "iTE Cloud Runtime"
+
+    def _list_open_sessions(
+        self, active_session_id: str, run_state: HostRunState
+    ) -> list[dict[str, Any]]:
+        """The active session first, then what this project has on disk.
+
+        The runtime serves one project, which may span several folders. Sessions
+        saved by the TUI show up here, which is what makes a TUI thread openable
+        from the desktop.
+        """
+        entries: list[dict[str, Any]] = []
+        if active_session_id:
+            entries.append(
+                {
+                    "session_id": active_session_id,
+                    "title": self._session_title(),
+                    "turn_count": int(getattr(self._session, "turn_count", 0) or 0),
+                    "is_active": True,
+                    "workspace": str(self.cwd),
+                    "is_running": bool(run_state.is_turn_running),
+                }
+            )
+        try:
+            listed = SessionManager().list_sessions(
+                workspace_path=self.cwd,
+                workspace_paths=self.roots,
+                project_id=self.project_id or None,
+                include_legacy_unscoped=False,
+            )
+        except Exception:
+            logger.exception("Could not list saved sessions")
+            listed = []
+        seen = {active_session_id} if active_session_id else set()
+        for item in listed:
+            session_id = str(item.get("session_id") or "").strip()
+            if not session_id or session_id in seen:
+                continue
+            seen.add(session_id)
+            entries.append(
+                {
+                    "session_id": session_id,
+                    "title": str(item.get("name") or "").strip() or self.cwd.name,
+                    "turn_count": int(item.get("turn_count", 0) or 0),
+                    "is_active": False,
+                    "workspace": str(item.get("workspace_path") or self.cwd),
+                    "is_running": False,
+                }
+            )
+        return entries
+
+    # --------------------------------------------------------------- snapshots
+
+    @staticmethod
+    def _apply_snapshot_metadata(session: Session, snapshot: SessionSnapshot) -> None:
+        session.set_session_id(snapshot.session_id)
+        session.name = snapshot.name
+        session.name_source = snapshot.name_source
+        session.name_locked = snapshot.name_locked
+        session.name_last_generated_turn = snapshot.name_last_generated_turn
+        session.name_last_attempt_turn = snapshot.name_last_attempt_turn
+        session.name_failed_attempts = snapshot.name_failed_attempts
+        session.name_context_hash = snapshot.name_context_hash
+        session.created_at = snapshot.created_at
+        session.updated_at = snapshot.updated_at
+        session.turn_count = snapshot.turn_count
+        session.plan_mode_enabled = snapshot.plan_mode_enabled
+        session.plan_phase = snapshot.plan_phase
+        session.plan_questions_asked = snapshot.plan_questions_asked
+        session.plan_target_questions = snapshot.plan_target_questions
+        session.pending_plan_text = snapshot.pending_plan_text
+        session.active_plan_text = snapshot.active_plan_text
+        session.show_planning_todos = snapshot.show_planning_todos
+        session.restore_learning_state(snapshot.learning_state)
+
+    @staticmethod
+    def _apply_snapshot_content(session: Session, snapshot: SessionSnapshot) -> None:
+        if session.context_manager is None:
+            return
+        if snapshot.transcript_state:
+            session.context_manager.restore_transcript_state(snapshot.transcript_state)
+        else:
+            session.context_manager.set_messages(snapshot.messages)
+        session.context_manager.set_total_usage(snapshot.total_usage)
+        session.restore_active_skills(snapshot.active_skills)
+        session.restore_todos_state(snapshot.todos_state)
+        session.restore_goal_state(snapshot.goal_state, snapshot.goal_history)
+        session.restore_change_history_state(snapshot.change_history_state)
+        session.restore_subagent_runtime_state(snapshot.subagent_runtime_state)
+
+    def _load_session_snapshot(self, session_id: str | None = None) -> SessionSnapshot | None:
+        manager = SessionManager()
+        target = str(session_id or "").strip()
+        if target:
+            return manager.load_session(target)
+        for item in manager.list_sessions(
+            workspace_path=self.cwd,
+            include_legacy_unscoped=False,
+        ):
+            if int(item.get("turn_count", 0) or 0) <= 0:
+                continue
+            snapshot = manager.load_session(str(item.get("session_id") or ""))
+            if snapshot is not None and snapshot.turn_count > 0:
+                return snapshot
+        return None
+
+    async def restore_session(self, session_id: str | None = None) -> bool:
+        """Load a saved session into the runtime.
+
+        Without an id this resumes the most recent session for this workspace,
+        which makes `ite serve --resume` the desktop counterpart of the TUI's
+        `--resume-last`.
+        """
+        if self._run_state.is_turn_running:
+            return False
+        snapshot = self._load_session_snapshot(session_id)
+        if snapshot is None:
+            return False
+        if snapshot.workspace_path:
+            stored = Path(snapshot.workspace_path).resolve()
+            in_project = stored in self.roots
+            if not in_project:
+                return False
+        if self._agent is None:
+            await self._ensure_agent(snapshot)
+        else:
+            session = self._session
+            if session is None or session.context_manager is None:
+                return False
+            self._apply_snapshot_metadata(session, snapshot)
+            self._apply_snapshot_content(session, snapshot)
+        self._run_state.turn_had_error = False
+        self._run_state.last_error_message = ""
+        self._change_feed = []
+        await self._publish_state()
+        return True
+
+    async def save_session(self) -> None:
+        """Persist the active session the way the TUI does after every turn."""
+        session = self._session
+        if session is None or session.context_manager is None:
+            return
+        if not str(getattr(session, "session_id", "") or ""):
+            return
+        # An untouched session would otherwise litter the session list.
+        if int(getattr(session, "turn_count", 0) or 0) <= 0 and (
+            session.context_manager.message_count == 0
+        ):
+            return
+        try:
+            snapshot = SessionSnapshot(
+                **session.snapshot_kwargs(
+                    workspace_path=str(self.cwd), project_id=self.project_id
+                )
+            )
+        except Exception:
+            logger.exception("Could not build the session snapshot")
+            return
+        try:
+            await asyncio.to_thread(SessionManager().save_session, snapshot)
+        except Exception:
+            logger.exception("Could not persist the session")
+
 
     # ------------------------------------------------------------------- turns
 
@@ -360,6 +534,9 @@ class HeadlessRuntimeHost:
             self._published_activity_label = ""
             self._turn_task = None
             self._append_change_feed()
+            # Persist after every turn so a TUI `--resume-last` (or another
+            # client) can pick the conversation up where the desktop left it.
+            await self.save_session()
             await self._publish_state()
 
         if pending_execute:
@@ -558,10 +735,12 @@ class HeadlessRuntimeHost:
         await self._publish_state()
 
     async def switch_session(self, session_id: str) -> bool:
-        # Single-runtime model: only the active session exists.
-        return bool(session_id) and session_id == str(
-            getattr(self._session, "session_id", "") or ""
-        )
+        target = str(session_id or "").strip()
+        if not target:
+            return False
+        if target == self._active_session_id():
+            return True
+        return await self.restore_session(target)
 
     # ------------------------------------------------------------------ github
 
@@ -754,6 +933,7 @@ class HeadlessRuntimeHost:
 
     async def shutdown(self) -> None:
         await self.cancel_turn()
+        await self.save_session()
         if self._server is not None:
             await self._server.stop()
             self._server = None

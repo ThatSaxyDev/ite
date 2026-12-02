@@ -18,7 +18,7 @@ Implement a hierarchical AGENTS.md system with three levels of precedence:
 
 **Merge Strategy:**
 - Later files in the list override earlier files (most specific wins)
-- 32 KiB combined size limit (existing behavior preserved)
+- 256 KiB combined size limit by default (`agents_max_bytes`, ceiling 8 MiB)
 - Files annotated with `<!-- From: {path} -->` comments
 
 ## File Structure Changes

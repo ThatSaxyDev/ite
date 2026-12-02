@@ -127,6 +127,8 @@ class SessionSnapshot:
     name_failed_attempts: int = 0
     name_context_hash: str | None = None
     workspace_path: str | None = None
+    project_id: str | None = None
+    parent_session_id: str | None = None
     plan_mode_enabled: bool = False
     learning_state: dict[str, Any] | None = None
     plan_phase: str = "idle"
@@ -153,6 +155,8 @@ class SessionSnapshot:
             "name_failed_attempts": self.name_failed_attempts,
             "name_context_hash": self.name_context_hash,
             "workspace_path": self.workspace_path,
+            "project_id": self.project_id,
+            "parent_session_id": self.parent_session_id,
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),
             "turn_count": self.turn_count,
@@ -187,6 +191,8 @@ class SessionSnapshot:
             name_failed_attempts=int(data.get("name_failed_attempts", 0)),
             name_context_hash=data.get("name_context_hash"),
             workspace_path=data.get("workspace_path"),
+            project_id=data.get("project_id"),
+            parent_session_id=data.get("parent_session_id"),
             created_at=datetime.fromisoformat(data["created_at"]),
             updated_at=datetime.fromisoformat(data["updated_at"]),
             turn_count=data["turn_count"],
@@ -314,7 +320,7 @@ class SessionManager:
         return {
             key: data.get(key)
             for key in (
-                "session_id", "name", "workspace_path", "created_at",
+                "session_id", "name", "workspace_path", "project_id", "created_at",
                 "updated_at", "turn_count",
             )
         }
@@ -373,21 +379,34 @@ class SessionManager:
         self,
         *,
         workspace_path: str | Path | None = None,
+        workspace_paths: tuple[str | Path, ...] | list[str | Path] | None = None,
+        project_id: str | None = None,
         include_legacy_unscoped: bool = True,
     ) -> list[dict[str, Any]]:
         target_workspace = (
             str(Path(workspace_path).resolve()) if workspace_path is not None else None
         )
+        target_workspaces = {
+            str(Path(item).resolve()) for item in (workspace_paths or ()) if item
+        }
+        if target_workspace is not None:
+            target_workspaces.add(target_workspace)
         sessions = []
         for file_path in self.sessions_dir.glob("*.json"):
             data = self._load_session_metadata(file_path)
             if not data:
                 continue
 
-            stored_workspace = data.get("workspace_path")
-            if target_workspace is not None:
+            stored_project = str(data.get("project_id") or "").strip()
+            if project_id:
+                # An explicit project is the strongest scope: a session belongs
+                # to it even if a folder was later added or removed.
+                if stored_project != project_id:
+                    continue
+            elif target_workspaces:
+                stored_workspace = data.get("workspace_path")
                 if stored_workspace:
-                    if str(Path(stored_workspace).resolve()) != target_workspace:
+                    if str(Path(stored_workspace).resolve()) not in target_workspaces:
                         continue
                 elif not include_legacy_unscoped:
                     continue
@@ -396,7 +415,8 @@ class SessionManager:
                 {
                     "session_id": data["session_id"],
                     "name": data.get("name"),
-                    "workspace_path": stored_workspace,
+                    "workspace_path": data.get("workspace_path"),
+                    "project_id": stored_project,
                     "created_at": data["created_at"],
                     "updated_at": data["updated_at"],
                     "turn_count": data["turn_count"],

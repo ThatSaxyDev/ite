@@ -2193,8 +2193,10 @@ class TurnMixin:
             if not self._cloud_signed_out:
                 self._prefetch_cloud_caches()
             run_state.failure_recovery_payload = None
-            await self._queue_goal_continuation_if_ready(session_id)
-            await self._dispatch_queued_payload_if_ready()
+            forked = await self._apply_pending_session_fork(session_id)
+            if not forked:
+                await self._queue_goal_continuation_if_ready(session_id)
+                await self._dispatch_queued_payload_if_ready()
         elif (
             self._active_session_id() == session_id
             and run_state.failure_recovery_payload is not None

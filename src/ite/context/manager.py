@@ -585,6 +585,10 @@ class ContextManager:
     def add_usage(self, usage: TokenUsage) -> None:
         self._total_usage += usage
 
+    def set_total_usage(self, usage: TokenUsage) -> None:
+        """Replace the running total, e.g. when restoring a saved session."""
+        self._total_usage = usage
+
     def estimate_current_context_tokens(self) -> int:
         """Best-effort token count for the current message context sent to the model."""
         messages = self.get_prompt_messages()

@@ -325,7 +325,7 @@ class LLMClient:
         return "model" in field_errors and "messages" in field_errors
 
     def _format_cloud_transport_error(self, exc: httpx.HTTPError, endpoint: str) -> str:
-        return f"Could not reach iTE bundled inference at {endpoint}: {exc}"
+        return "iTE couldn’t connect right now. Please try again shortly."
 
     def _format_cloud_http_error(
         self,
@@ -335,47 +335,18 @@ class LLMClient:
         payload: dict[str, Any],
         body: bytes,
     ) -> str:
-        formatted = self._format_cloud_error(payload)
         if payload.get("error"):
-            if formatted == "Bundled inference request failed.":
-                return (
-                    "Bundled inference request failed after reaching "
-                    f"{endpoint} (HTTP {status_code})."
-                )
-            return formatted
-
-        body_excerpt = body.decode("utf-8", errors="replace").strip()
-        body_lower = body_excerpt.lower()
-        if status_code == 403 and (
-            "<title>blocked</title>" in body_lower
-            or body_lower.startswith("<!doctype html")
-        ):
-            return (
-                "iTE Cloud inference was blocked before it reached the API app "
-                f"(HTTP 403 from {endpoint}). Server logs may not show "
-                "`POST /inference/chat` for this request. Try again in a moment; "
-                "if it keeps happening, the cloud host edge rules need to allow "
-                "terminal inference POSTs."
-            )
-        if len(body_excerpt) > 240:
-            body_excerpt = f"{body_excerpt[:240]}..."
-        message = f"iTE Cloud inference returned HTTP {status_code} from {endpoint}."
-        if body_excerpt:
-            message = f"{message} Response: {body_excerpt}"
-        return message
+            return self._format_cloud_error(payload)
+        return "iTE couldn’t complete that request right now. Please try again shortly."
 
     def _format_cloud_error(self, payload: dict[str, Any]) -> str:
-        error = payload.get("error") or {}
-        details = error.get("details") or {}
+        raw_error = payload.get("error") if isinstance(payload, dict) else None
+        error = raw_error if isinstance(raw_error, dict) else {}
+        raw_details = error.get("details")
+        details = raw_details if isinstance(raw_details, dict) else {}
         code = str(error.get("code") or "")
-        message = str(error.get("message") or "Bundled inference request failed.")
         window = str(details.get("window") or "")
         reset_at = str(details.get("resetAt") or "")
-        provider = str(details.get("provider") or "")
-        provider_status = details.get("providerStatus")
-        provider_ref = str(details.get("providerRef") or "")
-        provider_message = str(details.get("providerMessage") or "")
-
         def _window_label(value: str) -> str:
             return {
                 "five_hour": "5-hour window",
@@ -416,16 +387,35 @@ class LLMClient:
                 "Visit /pricing to start iTE Pro, or run `/setup` to connect your own model provider."
             )
 
-        if code == "provider_not_configured":
-            return (
-                "Bundled usage is not available yet for this model. "
-                "Run `/setup` to connect your own model provider, or use a local model for now."
-            )
+        if code in {"provider_not_configured", "provider_request_failed", "provider_unavailable", "internal_error"}:
+            return "iTE couldn’t complete that request right now. Please try again shortly."
 
         if code == "model_rate_limited":
+            policy_exceeded = str(details.get("policyExceeded") or "")
+            if policy_exceeded == "minute_requests":
+                lead = "You're sending requests a little too quickly right now."
+            else:
+                lead = "You've reached this model's request allowance for now."
+            reset_copy = ""
+            if reset_at:
+                try:
+                    reset_dt = datetime.fromisoformat(
+                        reset_at.replace("Z", "+00:00")
+                    ).astimezone()
+                    remaining = int(
+                        (reset_dt - datetime.now().astimezone()).total_seconds()
+                    )
+                    if remaining <= 0:
+                        reset_copy = " It clears now."
+                    elif remaining < 120:
+                        reset_copy = " It clears in under a minute."
+                    else:
+                        reset_copy = f" It clears in about {remaining // 60} minutes."
+                except ValueError:
+                    reset_copy = ""
             return (
-                "Too many bundled request round-trips happened in the current hourly pace window. "
-                "Your central usage balance is separate."
+                f"{lead}{reset_copy} "
+                "You can keep working with your own API key or a local model in the meantime."
             )
 
         if code == "model_budget_exhausted":
@@ -454,31 +444,16 @@ class LLMClient:
                 "Lower the output limit or use your own key."
             )
 
-        if code == "provider_request_failed":
-            parts = ["Bundled inference provider failed"]
-            if provider:
-                parts.append(f"({provider})")
-            if provider_status:
-                parts.append(f"with status {provider_status}")
-            message_text = " ".join(parts) + "."
-            if provider_ref:
-                message_text += f" Ref: {provider_ref}."
-            if provider_message:
-                message_text += f" {provider_message}"
-            message_text += " Try again in a moment, or use your own key or a local model for now."
-            return message_text
+        if code in {"auth_required", "expired_token", "invalid_grant"}:
+            return "Your iTE session expired. Please sign in again."
+        if code in {"rate_limited", "slow_down"}:
+            return "Too many requests. Please try again shortly."
+        if code == "unsupported_model":
+            return "This model is unavailable. Choose another model and try again."
+        if code == "invalid_request":
+            return "iTE couldn’t process that request. Please try again."
 
-        if code == "internal_error":
-            return (
-                "Bundled usage is temporarily unavailable right now. "
-                "Try again in a moment, or use your own key or a local model for now."
-            )
-
-        if window:
-            window_label = _window_label(window)
-            return f"{message} ({window_label})"
-
-        return message
+        return "iTE couldn’t complete that request right now. Please try again shortly."
 
     def _is_retryable_cloud_failure(
         self,

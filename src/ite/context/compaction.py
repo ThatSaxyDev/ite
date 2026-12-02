@@ -64,7 +64,10 @@ class ChatCompactor:
         return "\n\n---\n\n".join(output)
 
     async def compact(
-        self, context_manager: ContextManager
+        self,
+        context_manager: ContextManager,
+        *,
+        prompt: str | None = None,
     ) -> tuple[str | None, TokenUsage | None]:
         self.last_error = None
         # The prior compact artifact is essential to repeated compaction. Include
@@ -93,12 +96,11 @@ class ChatCompactor:
             / context_manager.token_estimate_ratio
         )
         summary_budget = min(8192, max(1, window // 5))
-        prompt = (
-            get_compaction_prompt()
-            + f"\nKeep the complete summary within {summary_budget} tokens."
-        )
+        instruction = (
+            prompt if prompt is not None else get_compaction_prompt()
+        ) + f"\nKeep the complete summary within {summary_budget} tokens."
         chunk_budget = (
-            int(window * 0.7) - count_tokens(prompt, model) - summary_budget - 256
+            int(window * 0.7) - count_tokens(instruction, model) - summary_budget - 256
         )
         if chunk_budget <= 0:
             self.last_error = "Context window is too small for the compaction instructions and summary reserve."
@@ -125,7 +127,7 @@ class ChatCompactor:
                         + chunk
                     )
                 compaction_messages = [
-                    {"role": "system", "content": prompt},
+                    {"role": "system", "content": instruction},
                     {"role": "user", "content": content},
                 ]
                 new_summary = ""

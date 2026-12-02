@@ -93,7 +93,7 @@ def test_oversized_draft_does_not_cut_or_replace_existing_file(tmp_path, monkeyp
     path.write_text("Maintainer constraints\n")
     response = draft(tmp_path)
     data = json.loads(response)
-    data["markdown"] += "\n" + "x" * 40000
+    data["markdown"] += "\n" + "x" * (300 * 1024)
     monkeypatch.setattr(
         init_command, "_run_init_investigator", AsyncMock(return_value=json.dumps(data))
     )
@@ -191,7 +191,7 @@ def test_combined_budget_preserves_inherited_constraints(tmp_path, monkeypatch):
     monkeypatch.setattr(
         init_command,
         "_get_agents_md_files",
-        lambda _: [(inherited, "constraint\n" * 5000)],
+        lambda _: [(inherited, "constraint\n" * 30000)],
     )
     monkeypatch.setattr(
         init_command, "_run_init_investigator", AsyncMock(return_value=draft(tmp_path))
@@ -203,13 +203,19 @@ def test_combined_budget_preserves_inherited_constraints(tmp_path, monkeypatch):
 
 def test_loader_reports_omissions_and_respects_configurable_budget(tmp_path):
     files = [(tmp_path / "AGENTS.md", "x" * 40000)]
-    warning = _merge_agents_md_instructions(files)
+    warning = _merge_agents_md_instructions(files, max_bytes=32768)
     assert "NOT loaded" in warning
     with pytest.raises(ValueError, match="would be omitted"):
-        _merge_agents_md_instructions(files, strict=True)
+        _merge_agents_md_instructions(files, max_bytes=32768, strict=True)
     merged = _merge_agents_md_instructions(files, max_bytes=65536, strict=True)
     assert "x" * 40000 in merged
     assert len(merged.encode()) <= 65536
+
+
+def test_loader_default_budget_accepts_large_projects(tmp_path):
+    files = [(tmp_path / "AGENTS.md", "x" * (200 * 1024))]
+    merged = _merge_agents_md_instructions(files, strict=True)
+    assert "x" * (200 * 1024) in merged
 
 
 @pytest.mark.parametrize("reason", ["timeout", "cancelled", "failed"])

@@ -889,3 +889,89 @@ class AgentEmptyReplyRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             any("stuck repeating the same discovery step" in error for error in errors)
         )
+
+
+class _CountingToolClient:
+    """Keeps calling a non-discovery tool, then answers once past a threshold."""
+
+    def __init__(self, final_after: int = 6) -> None:
+        self.calls = 0
+        self.final_after = final_after
+
+    async def close(self) -> None:
+        return None
+
+    async def chat_completion(self, messages, tools=None, stream=True):
+        self.calls += 1
+        if self.calls > self.final_after:
+            yield StreamEvent(
+                type=StreamEventType.TEXT_DELTA,
+                text_delta=TextDelta(content="All done."),
+            )
+            yield StreamEvent(type=StreamEventType.MESSAGE_COMPLETE, finish_reason="stop")
+            return
+        yield StreamEvent(
+            type=StreamEventType.TOOL_CALL_COMPLETE,
+            tool_call=ToolCall(
+                call_id=f"call_budget_{self.calls}",
+                name="fake_tool",
+                arguments={"value": str(self.calls)},
+            ),
+        )
+        yield StreamEvent(type=StreamEventType.MESSAGE_COMPLETE, finish_reason="stop")
+
+
+class AgentTurnBudgetTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+
+    async def _run(self, *, max_turns: int, continue_past_max_turns: bool):
+        config = Config(
+            cwd=Path(self.temp_dir.name),
+            api_key="test",
+            max_turns=max_turns,
+            continue_past_max_turns=continue_past_max_turns,
+        )
+        agent = Agent(config)
+        await agent.__aenter__()
+        self.addAsyncCleanup(agent.__aexit__, None, None, None)
+        fake_client = _CountingToolClient(final_after=6)
+        agent.session.client = fake_client
+        agent.session.tool_registry.register(_FakeTool(config))
+        events = [event async for event in agent.run("keep working")]
+        return fake_client, events
+
+    async def test_top_level_run_continues_past_turn_cap_without_error(self) -> None:
+        fake_client, events = await self._run(
+            max_turns=2, continue_past_max_turns=True
+        )
+
+        # The internal counter must not stop a productive run.
+        self.assertEqual(fake_client.calls, 7)
+        self.assertFalse(
+            any(
+                event.type == AgentEventType.AGENT_ERROR
+                and "maximum turns" in str(event.data.get("error", "")).lower()
+                for event in events
+            )
+        )
+        self.assertTrue(
+            any(
+                event.type == AgentEventType.TEXT_COMPLETE
+                and event.data.get("content") == "All done."
+                for event in events
+            )
+        )
+
+    async def test_bounded_worker_still_reports_turn_cap(self) -> None:
+        _fake_client, events = await self._run(
+            max_turns=2, continue_past_max_turns=False
+        )
+
+        errors = [
+            str(event.data.get("error", ""))
+            for event in events
+            if event.type == AgentEventType.AGENT_ERROR
+        ]
+        self.assertTrue(any("Maximum turns (2) reached" in error for error in errors))

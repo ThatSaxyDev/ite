@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from typing import Any
+
 from ite.commands import Command, CommandContext, CommandRegistry
 from ite.cloud import (
     CloudAuthError,
@@ -125,6 +128,55 @@ async def cmd_usage(ctx: CommandContext, args: list[str]) -> None:
             padding=(1, 2),
         )
     )
+
+    request_pace = summary.get("requestPace") or []
+    if isinstance(request_pace, list) and request_pace:
+        pace_table = Table.grid(padding=(0, 2))
+        pace_table.add_column(style="muted", justify="right", min_width=12)
+        pace_table.add_column(style="bold white")
+        pace_table.add_column(style="dim")
+        for row in request_pace:
+            if not isinstance(row, dict):
+                continue
+            model = str(row.get("model") or "").strip()
+            if not model:
+                continue
+            used = int(row.get("usedLastHour") or 0)
+            limit = max(1, int(row.get("requestsPerHour") or 1))
+            pace_table.add_row(
+                Text(model, style="muted"),
+                Text(f"{used}/{limit} requests", style="bold cyan"),
+                Text(_format_request_reset(row.get("hourResetAt")), style="dim"),
+            )
+        ctx.console.print()
+        ctx.console.print(
+            Panel(
+                pace_table,
+                title=Text.assemble(("⏱ ", ""), ("Request Pace", "bold bright_white")),
+                title_align="left",
+                border_style="cyan",
+                box=box.ROUNDED,
+                padding=(1, 2),
+            )
+        )
+
+
+def _format_request_reset(value: Any) -> str:
+    """Humanize an ISO reset timestamp into 'resets in 12m' style text."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        reset_at = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if reset_at.tzinfo is None:
+        reset_at = reset_at.replace(tzinfo=timezone.utc)
+    remaining = int((reset_at - datetime.now(timezone.utc)).total_seconds())
+    if remaining <= 0:
+        return "resets now"
+    minutes = max(1, remaining // 60)
+    return f"resets in {minutes}m"
 
 
 async def cmd_activity(ctx: CommandContext, args: list[str]) -> None:

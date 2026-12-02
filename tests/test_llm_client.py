@@ -246,7 +246,7 @@ class LLMClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured[1]["json"]["model"], "moonshotai/kimi-k2.5")
         self.assertEqual(events[-1].type, StreamEventType.MESSAGE_COMPLETE)
 
-    async def test_cloud_stream_http_error_includes_endpoint_and_status(self) -> None:
+    async def test_cloud_stream_http_error_hides_endpoint_and_status(self) -> None:
         config = self._bundled_config()
         client = LLMClient(config)
         session = type(
@@ -277,10 +277,10 @@ class LLMClientTests(unittest.IsolatedAsyncioTestCase):
                 events.append(event)
 
         self.assertEqual(events[0].type, StreamEventType.ERROR)
-        self.assertIn("HTTP 502", events[0].error)
-        self.assertIn("http://127.0.0.1:4000/inference/chat", events[0].error)
+        self.assertIn("Please try again shortly", events[0].error)
+        self.assertNotIn("http://127.0.0.1:4000/inference/chat", events[0].error)
 
-    async def test_cloud_stream_html_403_reports_edge_block_without_raw_html(self) -> None:
+    async def test_cloud_stream_html_403_is_safe_for_users(self) -> None:
         config = self._bundled_config()
         client = LLMClient(config)
         session = type(
@@ -313,11 +313,11 @@ class LLMClientTests(unittest.IsolatedAsyncioTestCase):
                 events.append(event)
 
         self.assertEqual(events[0].type, StreamEventType.ERROR)
-        self.assertIn("blocked before it reached the API app", events[0].error)
-        self.assertIn("HTTP 403", events[0].error)
+        self.assertIn("Please try again shortly", events[0].error)
+        self.assertNotIn("HTTP 403", events[0].error)
         self.assertNotIn("<!DOCTYPE html>", events[0].error)
 
-    async def test_cloud_stream_generic_error_mentions_it_reached_endpoint(self) -> None:
+    async def test_cloud_stream_generic_error_hides_endpoint(self) -> None:
         config = self._bundled_config()
         client = LLMClient(config)
         session = type(
@@ -350,8 +350,8 @@ class LLMClientTests(unittest.IsolatedAsyncioTestCase):
                 events.append(event)
 
         self.assertEqual(events[0].type, StreamEventType.ERROR)
-        self.assertIn("after reaching", events[0].error)
-        self.assertIn("http://127.0.0.1:4000/inference/chat", events[0].error)
+        self.assertIn("Please try again shortly", events[0].error)
+        self.assertNotIn("http://127.0.0.1:4000/inference/chat", events[0].error)
 
     def test_cloud_read_error_is_retryable(self) -> None:
         client = LLMClient(self._config())
@@ -362,7 +362,7 @@ class LLMClientTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-    def test_format_cloud_error_surfaces_provider_failure_details(self) -> None:
+    def test_format_cloud_error_hides_provider_failure_details(self) -> None:
         client = LLMClient(self._config())
 
         message = client._format_cloud_error(
@@ -380,10 +380,21 @@ class LLMClientTests(unittest.IsolatedAsyncioTestCase):
             }
         )
 
-        self.assertIn("provider failed", message.lower())
-        self.assertIn("minimax", message.lower())
-        self.assertIn("500", message)
-        self.assertIn("abc-123", message)
+        self.assertIn("Please try again shortly", message)
+        self.assertNotIn("minimax", message.lower())
+        self.assertNotIn("500", message)
+        self.assertNotIn("abc-123", message)
+
+    def test_operator_failures_never_show_legacy_api_diagnostics(self) -> None:
+        client = LLMClient(self._config())
+        for code in ("provider_request_failed", "provider_unavailable", "provider_not_configured", "internal_error", "unexpected_error"):
+            with self.subTest(code=code):
+                message = client._format_cloud_error({"error": {
+                    "code": code, "message": "Insufficient Balance secret-upstream-reference",
+                    "details": {"provider": "deepseek", "providerStatus": 402,
+                                "providerMessage": "Insufficient Balance secret-upstream-reference"},
+                }})
+                self.assertEqual(message, "iTE couldn’t complete that request right now. Please try again shortly.")
 
     def test_format_cloud_error_points_entitlement_denied_to_pricing(self) -> None:
         client = LLMClient(self._config())

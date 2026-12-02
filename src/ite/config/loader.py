@@ -32,8 +32,8 @@ AGENTS_FALLBACK_FILENAMES = [
     "CONTRIBUTING.md",
 ]
 
-# Maximum combined size for AGENTS.md files (32 KiB default)
-AGENTS_MAX_BYTES = 32 * 1024
+# Maximum combined size for AGENTS.md files (256 KiB default)
+AGENTS_MAX_BYTES = 256 * 1024
 AGENTS_STALE_AFTER_DAYS = 15
 
 WORKSPACE_DIR_NAME = ".ite"
@@ -923,9 +923,11 @@ def _render_system_config(config: dict[str, Any]) -> list[str]:
         "cloud_client_id",
         "onboarding_completed",
         "hooks_enabled",
-        "max_turns",
         "debug",
     ]
+    # Internal loop-budget knobs. They still parse for backward compatibility,
+    # but they are not advertised or re-written into the user's config.
+    hidden_keys = {"max_turns", "continue_past_max_turns", "init_max_turns"}
     rendered_keys: set[str] = set()
 
     for key in top_level_keys:
@@ -934,7 +936,7 @@ def _render_system_config(config: dict[str, Any]) -> list[str]:
             rendered_keys.add(key)
 
     for key, value in config.items():
-        if key in rendered_keys or isinstance(value, dict):
+        if key in rendered_keys or key in hidden_keys or isinstance(value, dict):
             continue
         lines.append(f"{key} = {_toml_value(value)}")
 
