@@ -5,6 +5,8 @@ import json
 import math
 import os
 import logging
+import re
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,18 @@ from ite.memory.response_intent import resolve_response_intent
 VALID_STORES = ("short_term", "long_term", "episodic", "semantic")
 MAX_EPISODIC_ENTRIES = 50
 DURABLE_MEMORY_TYPES = ("user", "feedback", "project", "reference")
+_EPISODE_STOP_WORDS = frozenset(
+    "about after again ago and are been before can could did do does for from had has have "
+    "how into like our please should some than that the their them then there these they "
+    "this those use was were what when where which while who why will with would you your".split()
+)
+_EPISODE_WORD = re.compile(r"[a-z0-9]+")
+_NAMED_ACRONYM = re.compile(r"\b[A-Z][A-Z0-9]{1,}\b")
+_EPISODE_CREDENTIAL = re.compile(
+    r"(?im)(\b(?:client[ _-](?:id|secret)|(?:access|refresh)[ _-]token|api[ _-]key)"
+    r"(?:[ \t]*[:=][ \t]*|[ \t]*\r?\n[ \t]*)[\"'`]?)"
+    r"[^\s&;,\"'`\\]{8,}"
+)
 logger = logging.getLogger(__name__)
 
 
@@ -101,6 +115,10 @@ def _query_profile(query: str) -> dict[str, bool]:
             )
         ),
     }
+
+
+def _episode_terms(text: str) -> set[str]:
+    return set(_EPISODE_WORD.findall(text.lower())) - _EPISODE_STOP_WORDS
 
 
 def _updated_sort_key(record: dict[str, Any]) -> tuple[int, str]:
@@ -270,9 +288,11 @@ class MemoryManager:
         cwd: str | Path,
         *,
         session_id: str | None = None,
+        redact_episode_text: Callable[[str], str] | None = None,
     ) -> None:
         self.cwd = Path(cwd).resolve()
         self._session_id = session_id
+        self._redact_episode_text = redact_episode_text
         self._degraded_mode = False
         self._degraded_reason: str | None = None
         self._fallback_entries: dict[str, dict[str, dict[str, Any]]] = {
@@ -516,9 +536,13 @@ class MemoryManager:
 
     def _normalize_episode(self, value: dict[str, Any]) -> dict[str, Any]:
         summary = str(value.get("summary", "")).strip()
+        detail = str(value.get("detail", summary)).strip()
+        if self._redact_episode_text is not None:
+            summary = self._redact_episode_text(summary)
+            detail = self._redact_episode_text(detail)
         return {
-            "summary": summary,
-            "detail": str(value.get("detail", summary)).strip(),
+            "summary": _EPISODE_CREDENTIAL.sub(r"\1[redacted]", summary),
+            "detail": _EPISODE_CREDENTIAL.sub(r"\1[redacted]", detail),
             "timestamp": str(value.get("timestamp") or _now_iso()),
             "session_id": value.get("session_id"),
             "workspace_id": str(value.get("workspace_id") or self.cwd),
@@ -740,6 +764,8 @@ class MemoryManager:
     def load_prompt_memory(self, current_user_text: str | None = None, *, limit: int = 5) -> dict[str, Any] | None:
         query = current_user_text or ""
         profile = _query_profile(query)
+        query_terms = _episode_terms(query)
+        named_topics = {term.lower() for term in _NAMED_ACRONYM.findall(query)}
         intent = resolve_response_intent(query)
         desired_durable_types = _desired_durable_types(query)
         candidates: list[dict[str, Any]] = []
@@ -791,7 +817,18 @@ class MemoryManager:
                 continue
             if _is_low_value_episode(summary_text):
                 continue
-            base = _lexical_score(query, f"{episode.get('summary', '')} {episode.get('detail', '')}")
+            episode_terms = _episode_terms(f"{summary_text} {episode.get('detail', '')}")
+            if named_topics and named_topics.isdisjoint(episode_terms):
+                continue
+            shared_terms = query_terms & episode_terms
+            if (
+                profile["has_query"]
+                and not profile["wants_memory"]
+                and len(shared_terms) < min(2, len(query_terms))
+                and not (named_topics & shared_terms)
+            ):
+                continue
+            base = len(shared_terms) / max(len(query_terms), 1)
             hotness = _hotness_score(
                 int(episode.get("access_count", 0) or 0),
                 str(episode.get("timestamp") or ""),

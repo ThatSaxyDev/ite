@@ -38,6 +38,7 @@ from ite.tools.builtin.subagent_runtime_tools import (
 from ite.tools.builtin.todo import TodosTool
 from ite.tools.discovery import ToolDiscoveryManager
 from ite.tools.mcp.mcp_manager import MCPManager
+from ite.tools.mcp.credentials import redact_client_credentials
 from ite.tools.registry import create_default_registry, refresh_subagent_tools
 
 AUTO_NAME_REFRESH_MILESTONES = (1, 3, 6)
@@ -73,7 +74,11 @@ class Session:
         self.tool_registry = create_default_registry(config)
         self.context_manager: ContextManager | None = None
         self.compact_artifact_manager = CompactArtifactManager(self.session_id)
-        self.memory_manager = MemoryManager(self.config.cwd, session_id=self.session_id)
+        self.memory_manager = MemoryManager(
+            self.config.cwd,
+            session_id=self.session_id,
+            redact_episode_text=self._redact_episode_text,
+        )
         self.session_memory_manager = SessionMemoryManager(
             self.config.cwd,
             session_id=self.session_id,
@@ -290,6 +295,11 @@ class Session:
 
     def _load_prompt_memory(self, current_user_text: str | None) -> dict | None:
         return self.memory_manager.load_prompt_memory(current_user_text)
+
+    def _redact_episode_text(self, text: str) -> str:
+        for server in self.config.mcp_servers.values():
+            text = redact_client_credentials(text, server)
+        return text
 
     def _load_session_memory(self) -> str | None:
         return self.session_memory_manager.get_content()

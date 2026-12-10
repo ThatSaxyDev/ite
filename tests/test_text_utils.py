@@ -18,7 +18,7 @@ class TextUtilsTests(unittest.TestCase):
         ), patch.object(
             text_utils.tiktoken,
             "get_encoding",
-            side_effect=RuntimeError("offline tokenizer registry unavailable"),
-        ):
+        ) as download:
             self.assertEqual(text_utils.count_tokens("abcd", model="unknown-model"), 1)
             self.assertEqual(text_utils.count_tokens("abcdefgh", model="unknown-model"), 2)
+        download.assert_not_called()

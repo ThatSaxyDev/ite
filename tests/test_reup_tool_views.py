@@ -3,14 +3,84 @@ from pathlib import Path
 
 from rich.table import Table
 from rich.text import Text
+from textual.app import App, ComposeResult
+from textual.containers import VerticalScroll
 
 from ite.ui.reup.command_views import build_sandbox_command_renderable
-from ite.ui.reup.tool_views import compact_tool_preview_blocks
-from ite.ui.reup.tool_views import normalize_unified_diff_paths
-from ite.ui.reup.tool_views import render_subagent_metrics_payload
-from ite.ui.reup.tool_views import render_subagent_payload
-from ite.ui.reup.tool_views import render_subagent_runtime_payload
-from ite.ui.reup.tool_views import render_git_log_output
+from ite.ui.reup.tool_views import (
+    compact_tool_preview_blocks,
+    normalize_unified_diff_paths,
+    render_git_log_output,
+    render_subagent_metrics_payload,
+    render_subagent_payload,
+    render_subagent_runtime_payload,
+)
+from ite.ui.reup.widgets.tool_cards import CompactToolCard, ToolCardStack
+
+
+class ToolCardDisclosureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_json_card_header_and_overflow_controls_work_independently(self):
+        await self._check_json_card_disclosure(stacked=False)
+
+    async def test_stacked_json_card_preserves_its_own_controls(self):
+        await self._check_json_card_disclosure(stacked=True)
+
+    async def _check_json_card_disclosure(self, *, stacked: bool):
+        card = CompactToolCard()
+        card.set_tool_content(
+            header=Text("JSON loaded", style="bold"),
+            compact_blocks=[Text("package.json")],
+            full_blocks=[Text("package.json"), Text('{"scripts": …}')],
+            overflow_blocks=[Text('{"scripts": {\n' + '  "build": "tsc",\n' * 40 + "}}")],
+            expanded=False,
+            truncated=True,
+        )
+        stack = ToolCardStack(stack_key="json", title=Text("JSON loaded"))
+
+        class ToolCardApp(App):
+            CSS = "ToolCardStack, .tool-stack-body { height: auto; }"
+
+            def compose(self) -> ComposeResult:
+                with VerticalScroll():
+                    if stacked:
+                        yield stack
+                    yield card
+
+        app = ToolCardApp()
+        async with app.run_test(size=(60, 12)) as pilot:
+            if stacked:
+                await stack.add_card(card)
+                await pilot.click(".tool-stack-header", offset=(3, 0))
+                self.assertTrue(stack.expanded)
+                await pilot.pause()
+
+            await pilot.click(card, offset=(5, 0))
+            self.assertTrue(card.expanded)
+            self.assertFalse(card.show_full)
+
+            await pilot.click(card, offset=(3, 1))
+            self.assertTrue(card.show_full)
+            self.assertGreater(card.size.height, app.size.height)
+
+            await pilot.click(card, offset=(3, 2))
+            self.assertTrue(card.show_full)
+            await pilot.click(card, offset=(3, 1))
+            self.assertTrue(card.expanded)
+            self.assertFalse(card.show_full)
+
+            await pilot.press("m")
+            self.assertTrue(card.show_full)
+            await pilot.click(card, offset=(5, 0))
+            self.assertFalse(card.expanded)
+            self.assertFalse(card.show_full)
+            await pilot.press("enter")
+            self.assertTrue(card.expanded)
+            self.assertFalse(card.show_full)
+
+            if stacked:
+                self.assertTrue(stack.expanded)
+                await pilot.click(".tool-stack-header", offset=(3, 0))
+                self.assertFalse(stack.expanded)
 
 
 class ReupToolViewsTests(unittest.TestCase):

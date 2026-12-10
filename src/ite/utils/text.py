@@ -11,11 +11,9 @@ def get_tokenizer(model: str):
         encoding = tiktoken.encoding_for_model(model)
         return encoding.encode
     except Exception:
-        try:
-            encoding = tiktoken.get_encoding("cl100k_base")
-            return encoding.encode
-        except Exception:
-            return None
+        # A tokenizer for a different model is still an estimate. Avoid a
+        # synchronous vocabulary download for providers tiktoken doesn't know.
+        return None
 
 
 def count_tokens(text: str, model: str = "gpt-4") -> int:

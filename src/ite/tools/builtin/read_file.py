@@ -111,7 +111,7 @@ class ReadFileTool(Tool):
 
             output = "\n".join(formatted_lines)
 
-            token_count = count_tokens(output)
+            token_count = count_tokens(output, self.config.model_name)
 
             truncated = False
 

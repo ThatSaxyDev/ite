@@ -264,8 +264,8 @@ class MemoryManagerTests(unittest.TestCase):
                 "response_controls",
                 "session_memory",
                 "compact_state",
-                "transcript_tail",
                 "durable_memory",
+                "transcript_tail",
             ],
         )
         compact_messages = next(
@@ -706,6 +706,45 @@ class MemoryManagerTests(unittest.TestCase):
         self.assertTrue(any("fixed memory scoping" in summary for summary in summaries))
         self.assertFalse(any("how do i like my responses" in summary for summary in summaries))
         self.assertFalse(any("what are tools in this repo" in summary for summary in summaries))
+
+    def test_prompt_memory_matches_the_named_topic_before_recalling_an_episode(self) -> None:
+        workspace = self.base_path / "ws-topic"
+        workspace.mkdir()
+        manager = MemoryManager(workspace)
+        manager.append_episode(
+            "Context compacted after 10 turns: configured MCP with Paystack client credentials.",
+            source="context_compaction",
+        )
+        manager.append_episode(
+            "Built a GPUI window for the native Rust shell.",
+            source="session_exit",
+        )
+
+        bundle = manager.load_prompt_memory("I was fiddling with a GPUI desktop client a while ago")
+
+        self.assertIsNotNone(bundle)
+        episodes = [item["summary"] for item in bundle["episodic"]]
+        self.assertEqual(episodes, ["Built a GPUI window for the native Rust shell."])
+        mcp = manager.load_prompt_memory("What did we decide about MCP last time?")
+        self.assertIsNotNone(mcp)
+        self.assertEqual(len(mcp["episodic"]), 1)
+        self.assertIn("Paystack", mcp["episodic"][0]["summary"])
+
+    def test_legacy_episode_redacts_labeled_credentials_on_recall(self) -> None:
+        workspace = self.base_path / "ws-legacy-credentials"
+        workspace.mkdir()
+        manager = MemoryManager(workspace)
+        path = manager._store_path("episodic")
+        credential_text = "MCP client setup\nClient ID\nexample-old-identifier\nclient_secret=example-old-secret"
+        manager._atomic_write_json(path, {"episodes": [{"summary": credential_text}]})
+
+        bundle = manager.load_prompt_memory("Recall the MCP client setup from last time")
+
+        self.assertIsNotNone(bundle)
+        summary = bundle["episodic"][0]["summary"]
+        self.assertIn("MCP client setup", summary)
+        self.assertNotIn("example-old-identifier", summary)
+        self.assertNotIn("example-old-secret", summary)
 
     def test_memory_tool_short_term_follows_session_id(self) -> None:
         workspace = self.base_path / "ws-tool"
