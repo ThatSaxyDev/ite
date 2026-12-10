@@ -186,3 +186,34 @@ class MountedStreamingTests(unittest.IsolatedAsyncioTestCase):
                             await turn
                         footer = app.query_one(".turn-timing", Static).render().plain
                         self.assertRegex(footer, r"^(?:\d+ ms|\d+\.\d s|\d+m \d{2}s)$")
+
+    async def test_older_activity_update_keeps_indicator_used_by_newer_update(self):
+        directory = self.enterContext(TemporaryDirectory())
+        config = Config(cwd=Path(directory), cloud_auth_enabled=False)
+        app = ReupApp(config)
+        with patch.object(app, "_bootstrap_after_mount", new_callable=AsyncMock):
+            async with app.run_test():
+                conversation = app.query_one("#conversation", VerticalScroll)
+                mount = conversation.mount
+                indicator_mounted = asyncio.Event()
+                finish_mount = asyncio.Event()
+
+                async def pause_mount(*widgets):
+                    await mount(*widgets)
+                    indicator_mounted.set()
+                    await finish_mount.wait()
+
+                with patch.object(conversation, "mount", side_effect=pause_mount):
+                    old = asyncio.create_task(
+                        app._show_activity_indicator("Thinking", app._activity_version)
+                    )
+                    try:
+                        async with asyncio.timeout(3):
+                            await indicator_mounted.wait()
+                        app._activity_version += 1
+                        await app._show_activity_indicator("Cogitating", app._activity_version)
+                    finally:
+                        finish_mount.set()
+                        await old
+                indicator = app.query_one(".activity-indicator", Static)
+                self.assertIn("Cogitating", indicator.render().plain)

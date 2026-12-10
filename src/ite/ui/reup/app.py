@@ -1405,6 +1405,8 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
             return
         conversation = self.query_one("#conversation", VerticalScroll)
         await self._dedupe_activity_indicators(conversation)
+        if version is not None and version != self._activity_version:
+            return
         content = self._render_activity_indicator_text(label)
         widget = self._activity_widget
         mounted_new_widget = False
@@ -1415,11 +1417,10 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
             mounted_new_widget = True
             self._message_count += 1
             self._refresh_empty_state()
-        if (
-            widget is None
-            or self._activity_widget is not widget
-            or (version is not None and version != self._activity_version)
-        ):
+        # The newer update owns visibility and may already be using this widget.
+        if version is not None and version != self._activity_version:
+            return
+        if widget is None or self._activity_widget is not widget:
             if mounted_new_widget:
                 try:
                     await widget.remove()
