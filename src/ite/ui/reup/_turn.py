@@ -2405,7 +2405,7 @@ class TurnMixin:
                     return
                 if event.type == AgentEventType.MODEL_REQUEST_START:
                     timing.model_rounds += 1
-                    label = f"Waiting for model · round {timing.model_rounds}"
+                    label = self._progress_state_label()
                 else:
                     label = f"Retrying model · round {timing.model_rounds}"
                 if session_id == self._active_session_id():

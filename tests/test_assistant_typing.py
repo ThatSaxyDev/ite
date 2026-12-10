@@ -135,7 +135,7 @@ class MountedStreamingTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             assert widget._stream is None
 
-    async def test_mounted_turn_shows_wait_and_final_timing(self):
+    async def test_mounted_turn_uses_normal_progress_label_and_shows_final_timing(self):
         with TemporaryDirectory() as directory:
             config = Config(
                 cwd=Path(directory),
@@ -145,9 +145,11 @@ class MountedStreamingTests(unittest.IsolatedAsyncioTestCase):
             async with Agent(config) as agent:
                 app = ReupApp(config)
                 app.agent = agent
+                retry = asyncio.Event()
                 release = asyncio.Event()
 
                 async def completion(messages, **kwargs):
+                    await retry.wait()
                     yield StreamEvent(StreamEventType.RETRYING)
                     await release.wait()
                     yield StreamEvent(StreamEventType.TEXT_DELTA, text_delta=TextDelta("GPUI client found."))
@@ -158,16 +160,28 @@ class MountedStreamingTests(unittest.IsolatedAsyncioTestCase):
                     patch.object(app, "_bootstrap_after_mount", new_callable=AsyncMock),
                     patch.object(app, "auto_save", new_callable=AsyncMock),
                     patch.object(app, "_queue_session_tabs_refresh"),
+                    patch.object(app, "_progress_state_label", return_value="thinking"),
                 ):
                     async with app.run_test() as pilot:
                         turn = asyncio.create_task(app.run_agent_message("Where is my GPUI client?"))
                         try:
+                            await until(
+                                lambda: app._run_state().timing is not None
+                                and app._run_state().timing.model_rounds > 0
+                            )
+                            await until(lambda: bool(app.query(".activity-indicator")))
+                            await pilot.pause()
+                            indicator = app.query_one(".activity-indicator", Static)
+                            self.assertIn("Thinking", indicator.render().plain)
+                            retry.set()
+
                             await until(lambda: "Retrying model" in app._top_state_text)
                             await until(lambda: bool(app.query(".activity-indicator")))
                             await pilot.pause()
                             indicator = app.query_one(".activity-indicator", Static)
                             self.assertIn("Retrying Model", indicator.render().plain)
                         finally:
+                            retry.set()
                             release.set()
                             await turn
                         footer = app.query_one(".turn-timing", Static).render().plain
