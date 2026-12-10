@@ -33,6 +33,7 @@ from ite.tools.builtin.subagent_runtime_tools import (
     SpawnSubagentsTool,
     SpawnSubagentTool,
     SubagentMetricsTool,
+    SubagentProposalTool,
     WaitSubagentTool,
 )
 from ite.tools.builtin.todo import TodosTool
@@ -94,6 +95,10 @@ class Session:
             config=self.config,
             session_id=self.session_id,
             tool_registry=self.tool_registry,
+        )
+        self.subagent_runtime.persist_assignments = not config.subagent_worker
+        self.subagent_runtime.can_delegate = lambda: (
+            not self.learning.enabled and (not self.plan_mode_enabled or self.plan_phase == "executing")
         )
         self._sync_subagent_runtime_tools()
         self.discovery_manager = ToolDiscoveryManager(
@@ -195,10 +200,11 @@ class Session:
                 details=self.memory_manager.degraded_reason or "memory manager degraded",
             )
 
-        self.discovery_manager.discover_all()
-        refresh_subagent_tools(self.tool_registry, self.config)
-        self.skill_manager.discover()
-        self.restore_active_skills(self.active_skill_refs)
+        if not self.config.subagent_worker:
+            self.discovery_manager.discover_all()
+            refresh_subagent_tools(self.tool_registry, self.config)
+            self.skill_manager.discover()
+            self.restore_active_skills(self.active_skill_refs)
         self.context_manager = ContextManager(
             config=self.config,
             user_memory=user_memory,
@@ -239,6 +245,11 @@ class Session:
                 }
                 for run in runs
             ]
+        if not self.config.subagent_worker:
+            if self.config.subagent_delegation == "explicit":
+                state["delegation_policy"] = "Delegate only when the user explicitly asks for it."
+            elif self.config.subagent_delegation == "off":
+                state["delegation_policy"] = "Delegation is disabled in this session."
         if not state:
             return None
         return (
@@ -294,6 +305,8 @@ class Session:
         return metadata
 
     def _load_prompt_memory(self, current_user_text: str | None) -> dict | None:
+        if self.config.subagent_worker:
+            return None
         return self.memory_manager.load_prompt_memory(current_user_text)
 
     def _redact_episode_text(self, text: str) -> str:
@@ -424,6 +437,7 @@ class Session:
             "list_subagents",
             "cancel_subagent",
             "subagent_metrics",
+            "subagent_proposal",
         ):
             tool = self.tool_registry.get(name)
             if isinstance(
@@ -435,6 +449,7 @@ class Session:
                     ListSubagentsTool,
                     CancelSubagentTool,
                     SubagentMetricsTool,
+                    SubagentProposalTool,
                 ),
             ):
                 tool.set_runtime(self.subagent_runtime)
@@ -855,6 +870,8 @@ class Session:
         self._sync_subagent_runtime_tools()
 
     def record_lifecycle_episode(self, summary: str, *, source: str) -> None:
+        if self.config.subagent_worker:
+            return
         self.memory_manager.append_episode(
             summary,
             detail=summary,

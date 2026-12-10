@@ -2505,6 +2505,22 @@ class StreamingMixin:
         payload = output if success else (error or output)
         payload = payload or ""
 
+        if name in {"spawn_subagent", "spawn_subagents"} and success and self.agent and self.agent.session:
+            from ite.ui.reup.subagents import DelegationGroup
+
+            runtime = self.agent.session.subagent_runtime
+            entries = md.get("runs") or ([md["run"]] if isinstance(md.get("run"), dict) else [])
+            groups = {entry.get("group_id") for entry in entries if isinstance(entry, dict)}
+            existing = {widget.group_id for widget in conversation.query(DelegationGroup)
+                        if widget.runtime is runtime}
+            for group_id in sorted(group for group in groups if group and group not in existing):
+                group = DelegationGroup(runtime, group_id)
+                await conversation.mount(group, before=card)
+                group.refresh_group()
+            if groups - {None, ""}:
+                card.display = False
+                return
+
         if name == "shell":
             shell_md = dict(md)
             shell_md.setdefault("running", False)
@@ -3135,6 +3151,12 @@ class StreamingMixin:
                     theme_variables=self._theme_tokens(),
                 )
             )
+        elif name == "subagent_proposal":
+            blocks.append(Text(narrative, style=self._style("muted")))
+            if success and args.get("action") == "preview":
+                blocks.append(render_numbered_unified_diff(output, self._theme_tokens()))
+            else:
+                blocks.append(Text(payload))
         elif name == "subagent_metrics":
             blocks.append(Text(narrative, style=self._style("muted")))
             blocks.extend(

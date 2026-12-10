@@ -362,6 +362,31 @@ class ComposerMixin:
 
 
     def _filtered_command_palette(self, text: str) -> list[SlashCommandOption]:
+        parts = text.split()
+        session = self.agent.session if self.agent else None
+        if (session and len(parts) >= 2 and parts[0].lower() == "/agents"
+                and parts[1].lower() in {"inspect", "steer", "stop"}):
+            command = parts[1].lower()
+            groups = command == "stop" and parts[2:3] == ["--group"]
+            prefix = parts[:3] if groups else parts[:2]
+            args = parts[len(prefix):]
+            if (not args and text.endswith(" ")) or (len(args) == 1 and not text.endswith(" ")):
+                partial = args[0].lower() if args else ""
+                options = {}
+                for run in session.subagent_runtime.list_runs():
+                    if command != "inspect" and run.status not in {"queued", "running", "stopping"}:
+                        continue
+                    target = run.group_id if groups else run.run_id
+                    if not target or not target.lower().startswith(partial):
+                        continue
+                    insert = " ".join([*prefix, target])
+                    options.setdefault(target, SlashCommandOption(
+                        name=insert, description=f"{run.status} · {run.goal[:80]}",
+                        insert_text=insert, requires_input=command == "steer",
+                        parent=" ".join(prefix),
+                    ))
+                if options:
+                    return list(options.values())
         return filtered_command_palette(
             text,
             command_palette_options=self._command_palette_options,
@@ -2080,6 +2105,10 @@ class ComposerMixin:
         prompt = self.query_one("#prompt", TextArea)
         message = prompt.text.strip()
         if not message:
+            return
+        if message.split(maxsplit=1)[0].lower() == "/agents":
+            self._clear_composer_after_submit()
+            await self.run_command(message)
             return
         if self._is_turn_running and await self._send_active_shell_input(message):
             return

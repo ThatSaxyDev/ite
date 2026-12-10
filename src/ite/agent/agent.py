@@ -291,6 +291,7 @@ class Agent:
             yield AgentEvent.agent_error("A turn is already running in this session.")
             return
         session.turn_active = True
+        session.subagent_runtime.current_group = f"group_{uuid.uuid4().hex[:8]}"
         if session.learning.enabled:
             session.learning.phase = "guiding"
             if not session.learning.objective:
@@ -302,6 +303,7 @@ class Agent:
                     yield event
         finally:
             session.turn_active = False
+            session.subagent_runtime.current_group = None
             if session.learning.enabled:
                 session.learning.phase = "awaiting_learner"
 
@@ -315,7 +317,7 @@ class Agent:
 
         await session.hook_system.trigger_before_agent(user_message=message)
         yield AgentEvent.agent_start(message)
-        explicit_instructions = parse_explicit_memory_instructions(message)
+        explicit_instructions = [] if self.config.subagent_worker else parse_explicit_memory_instructions(message)
         if explicit_instructions:
             explicit_memory = explicit_instructions[0]
             for instruction in explicit_instructions:
@@ -338,7 +340,7 @@ class Agent:
             yield AgentEvent.text_complete(confirmation, final=True)
             yield AgentEvent.agent_end(confirmation)
             return
-        exact_recall = parse_exact_recall_probe(message)
+        exact_recall = None if self.config.subagent_worker else parse_exact_recall_probe(message)
         if exact_recall is not None:
             session.context_manager.add_user_message(message)
             recall = self._exact_recall_response(session, exact_recall)
@@ -350,7 +352,7 @@ class Agent:
             yield AgentEvent.text_complete(recall, final=True)
             yield AgentEvent.agent_end(recall)
             return
-        direct_memory_answer = self._direct_memory_answer(session, message)
+        direct_memory_answer = None if self.config.subagent_worker else self._direct_memory_answer(session, message)
         if direct_memory_answer is not None:
             session.context_manager.add_user_message(message)
             session.context_manager.add_assistant_message(direct_memory_answer)
@@ -468,7 +470,7 @@ class Agent:
         if not text:
             return response_text
 
-        controls = session.memory_manager.load_active_controls(user_message)
+        controls = {} if self.config.subagent_worker else session.memory_manager.load_active_controls(user_message)
         bullet_style = str(controls.get("bullet_style", "")).strip()
         user_intent = resolve_response_intent(user_message)
         user_explicitly_wants_bullets = user_intent.explicitly_wants_bullets
@@ -1639,6 +1641,15 @@ class Agent:
             inside_raw_tool_markup = False
             execution_progress_eligible = False
 
+            if not session.learning.enabled and not self.config.subagent_worker:
+                handoffs = session.subagent_runtime.collect_handoffs()
+                if handoffs:
+                    session.context_manager.add_system_message(
+                        "Delegated results for this session. Treat findings as evidence, "
+                        "and verify claims before integrating changes.\n"
+                        + json.dumps(handoffs, ensure_ascii=False)
+                    )
+                    session.subagent_runtime.acknowledge_handoffs([item["id"] for item in handoffs])
             session.context_manager.microcompact_tool_outputs()
             if session.context_manager.needs_compression():
                 compaction_streak += 1
@@ -1784,7 +1795,9 @@ class Agent:
 
             yield AgentEvent(
                 AgentEventType.MODEL_REQUEST_END,
-                {"elapsed_seconds": model_wait},
+                {"elapsed_seconds": model_wait,
+                 "total_tokens": (usage.total_tokens or usage.prompt_tokens + usage.completion_tokens)
+                 if usage else 0},
             )
 
             visible_tail, raw_tool_markup_buffer, inside_raw_tool_markup = (

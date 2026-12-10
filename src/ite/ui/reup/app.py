@@ -405,6 +405,19 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
     on_threads_toggle_pressed = PanelsMixin.on_threads_toggle_pressed
     on_update_required_exit_pressed = CloudMixin.on_update_required_exit_pressed
 
+    def _refresh_delegation_groups(self) -> None:
+        from ite.ui.reup.subagents import DelegationGroup
+
+        for group in self.query(DelegationGroup):
+            group.refresh_group()
+        server = self._remote_server
+        session = self.agent.session if self.agent else None
+        if server and server.is_running and session:
+            state = (session.session_id, session.subagent_runtime.live_state())
+            if state != getattr(self, "_last_delegation_state", None):
+                self._last_delegation_state = state
+                self.run_worker(self._broadcast_remote_state(), group="remote-delegation", exclusive=True)
+
     @staticmethod
     def is_macos_terminal_app() -> bool:
         """True when running inside macOS Terminal.app.
@@ -857,6 +870,7 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
         self._apply_change_review_panel_state()
         self._apply_hooks_panel_state()
         self.set_interval(0.15, self._tick_top_indicator)
+        self.set_interval(0.35, self._refresh_delegation_groups)
         self.set_interval(1.0, self._tick_goal_display)
         self.set_interval(4.5, self._tick_aside_gerund)
         self.set_interval(0.35, self._tick_live_context_meter)

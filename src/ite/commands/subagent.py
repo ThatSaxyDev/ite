@@ -149,3 +149,50 @@ def register(registry: CommandRegistry) -> None:
         handler=cmd_subagent,
         aliases=["/subagents"],
     ))
+
+
+    registry.register(Command(
+        name="/agents",
+        description="Inspect, steer, or stop delegated assignments",
+        handler=cmd_agents,
+    ))
+
+
+async def cmd_agents(ctx: CommandContext, args: list[str]) -> None:
+    from rich.text import Text
+
+    session = ctx.agent.session if ctx.agent else None
+    if session is None:
+        ctx.console.print("No active chat.")
+        return
+    runtime = session.subagent_runtime
+    try:
+        if not args:
+            for run in runtime.list_runs():
+                ctx.console.print(Text(f"{run.run_id}  {run.status}  {run.goal}"))
+            if not runtime.list_runs():
+                ctx.console.print("No delegated work in this chat.")
+        elif args[0] == "inspect" and len(args) == 2:
+            run = runtime.get_run(args[1])
+            if run is None:
+                raise ValueError("Unknown assignment.")
+            ctx.console.print(Text(f"{run.run_id}  {run.status}  {run.goal}"))
+            ctx.console.print(Text(run.summary or run.queue_reason or run.current_activity))
+        elif args[0] == "steer" and len(args) >= 3:
+            runtime.steer(args[1], " ".join(args[2:]))
+            ctx.console.print("Instruction queued.")
+        elif args[0] == "stop" and (len(args) == 2 or len(args) == 3 and args[1] == "--group"):
+            if args[1] == "--group":
+                ids = [run.run_id for run in runtime.list_runs() if run.group_id == args[2]]
+            else:
+                ids = [args[1]] if runtime.get_run(args[1]) else []
+            if not ids:
+                raise ValueError("Unknown assignment or group.")
+            result = await runtime.cancel(run_ids=ids)
+            stopped = ", ".join(result["cancelled_run_ids"])
+            ctx.console.print(Text(f"Stopped {stopped}." if stopped else "No assignments stopped."))
+        else:
+            raise ValueError("Use /agents inspect <id>, steer <id> <message>, or stop <id>.")
+    except ValueError as error:
+        ctx.outcome = "failed"
+        ctx.console.print(Text(str(error)))

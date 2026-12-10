@@ -47,6 +47,7 @@ from ite.tools.builtin.subagent_runtime_tools import SpawnSubagentTool
 from ite.tools.builtin.subagent_runtime_tools import SpawnSubagentsTool
 from ite.tools.builtin.subagent_runtime_tools import SubagentMetricsTool
 from ite.tools.builtin.subagent_runtime_tools import WaitSubagentTool
+from ite.tools.builtin.subagent_runtime_tools import SubagentProposalTool
 
 __all__ = [
     "ReadFileTool",
@@ -98,6 +99,7 @@ __all__ = [
     "WaitSubagentTool",
     "ListSubagentsTool",
     "CancelSubagentTool",
+    "SubagentProposalTool",
 ]
 
 
@@ -152,4 +154,5 @@ def get_all_builtin_tools() -> list[type]:
         WaitSubagentTool,
         ListSubagentsTool,
         CancelSubagentTool,
+        SubagentProposalTool,
     ]

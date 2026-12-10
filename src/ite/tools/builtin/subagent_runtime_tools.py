@@ -1,28 +1,42 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+import subprocess
+from pathlib import Path
+from typing import Any, Literal
 
-from pydantic import BaseModel
-from pydantic import Field
+from pydantic import BaseModel, Field
 
-from ite.agent.subagent_runtime import CircuitOpenError
-from ite.agent.subagent_runtime import SubagentRuntime
-from ite.tools.base import Tool
-from ite.tools.base import ToolInvocation
-from ite.tools.base import ToolMetadata
-from ite.tools.base import ToolResult
-from ite.tools.base import ToolRiskLevel
+from ite.agent.subagent_runtime import CircuitOpenError, SubagentRuntime
+from ite.agent.subagent_workspace import WriteOperation
+from ite.tools.base import (
+    Tool,
+    ToolConfirmation,
+    ToolInvocation,
+    ToolMetadata,
+    ToolResult,
+    ToolRiskLevel,
+)
 
 
 class SpawnSubagentParams(BaseModel):
-    subagent: str = Field(..., description="Registered subagent name without the `subagent_` prefix.")
-    goal: str = Field(..., description="Task to delegate to the selected subagent.")
+    subagent: str = Field(..., description="Registered profile without the subagent_ prefix.")
+    goal: str = Field(..., description="Assignment brief and acceptance criteria.")
+    context: str = Field("", description="Selected user constraints, decisions, and evidence references.")
+    repository_path: str | None = Field(None, description="Repository root relative to this workspace.")
+    read_paths: list[str] = Field(default_factory=list, max_length=128, description="Optional repository-relative read scopes.")
+    request_id: str | None = Field(None, max_length=100, description="Stable ID for idempotent submission retries.")
+    write_paths: list[str] = Field(default_factory=list, max_length=128, description="Exact file or directory scopes for implementer.")
+    operations: list[WriteOperation] = Field(default_factory=list, description="Granted mutation operations for implementer.")
+    include_local: bool = Field(False, description="Capture scoped uncommitted files as part of the baseline.")
+    review_of: str | None = Field(None, description="Implementer run ID to review with code_reviewer.")
+
+    def launch_arguments(self) -> dict[str, Any]:
+        return self.model_dump(exclude={"subagent"})
 
 
-class SpawnSubagentRequest(BaseModel):
-    subagent: str = Field(..., description="Registered subagent name without the `subagent_` prefix.")
-    goal: str = Field(..., description="Task to delegate to the selected subagent.")
+class SpawnSubagentRequest(SpawnSubagentParams):
+    pass
 
 
 class SpawnSubagentsParams(BaseModel):
@@ -83,7 +97,7 @@ class _SubagentRuntimeTool(Tool):
 class SpawnSubagentTool(_SubagentRuntimeTool):
     name = "spawn_subagent"
     description = "Start a subagent run in the background so the parent can continue and wait later."
-    schema = SpawnSubagentParams
+    schema: type[BaseModel] = SpawnSubagentParams
 
     def get_metadata(self, params: dict[str, Any]) -> ToolMetadata:
         return ToolMetadata(
@@ -114,7 +128,7 @@ class SpawnSubagentTool(_SubagentRuntimeTool):
         cleaned = str(requested).strip()
         if cleaned in available:
             return cleaned, None
-        if "codebase_investigator" in available:
+        if cleaned != "implementer" and "codebase_investigator" in available:
             return "codebase_investigator", cleaned or None
         return cleaned, None
 
@@ -128,8 +142,8 @@ class SpawnSubagentTool(_SubagentRuntimeTool):
         try:
             run, reused_existing = await runtime.spawn(
                 subagent=selected_subagent,
-                goal=params.goal,
                 parent_tool_call_id=invocation.call_id,
+                **params.launch_arguments(),
             )
         except CircuitOpenError as exc:
             return ToolResult.error_result(
@@ -142,7 +156,7 @@ class SpawnSubagentTool(_SubagentRuntimeTool):
                     "failure_count": exc.failure_count,
                 },
             )
-        except ValueError as exc:
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
             available = self._available_subagents(runtime)
             return ToolResult.error_result(
                 error=str(exc),
@@ -187,6 +201,7 @@ class SpawnSubagentsTool(SpawnSubagentTool):
             )
 
         runs: list[dict[str, Any]] = []
+        failures: list[dict[str, Any]] = []
         reused_count = 0
         resolved: list[dict[str, str]] = []
 
@@ -198,36 +213,12 @@ class SpawnSubagentsTool(SpawnSubagentTool):
             try:
                 run, reused_existing = await runtime.spawn(
                     subagent=selected_subagent,
-                    goal=request.goal,
                     parent_tool_call_id=invocation.call_id,
+                    **request.launch_arguments(),
                 )
-            except CircuitOpenError as exc:
-                return ToolResult.error_result(
-                    error=str(exc),
-                    metadata={
-                        "circuit_open": True,
-                        "circuit_reopen_at": exc.reopen_at.isoformat(),
-                        "failure_count": exc.failure_count,
-                        "failed_request": {
-                            "subagent": request.subagent,
-                            "goal": request.goal,
-                        },
-                        "runs": runs,
-                    },
-                )
-            except ValueError as exc:
-                available = self._available_subagents(runtime)
-                return ToolResult.error_result(
-                    error=str(exc),
-                    metadata={
-                        "available_subagents": available,
-                        "failed_request": {
-                            "subagent": request.subagent,
-                            "goal": request.goal,
-                        },
-                        "runs": runs,
-                    },
-                )
+            except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+                failures.append({"subagent": request.subagent, "goal": request.goal, "error": str(exc)})
+                continue
             runs.append(run.to_dict())
             if reused_existing:
                 reused_count += 1
@@ -240,13 +231,16 @@ class SpawnSubagentsTool(SpawnSubagentTool):
                 )
 
         payload: dict[str, Any] = {
-            "spawned": True,
+            "spawned": bool(runs),
             "runs": runs,
+            "rejected_requests": failures,
             "count": len(runs),
             "reused_existing_count": reused_count,
         }
         if resolved:
             payload["resolved_subagents"] = resolved
+        if not runs and failures:
+            return ToolResult.error_result("No assignments were accepted.", metadata=payload)
         return ToolResult.success_result(
             json.dumps(payload, indent=2),
             metadata=payload,
@@ -275,6 +269,7 @@ class WaitSubagentTool(_SubagentRuntimeTool):
             timeout_seconds=params.timeout_seconds,
             return_when=params.return_when,
         )
+        runtime.acknowledge_handoffs(result["completed_run_ids"])
         return ToolResult.success_result(
             json.dumps(result, indent=2),
             metadata=result,
@@ -364,3 +359,93 @@ class SubagentMetricsTool(_SubagentRuntimeTool):
             json.dumps(result, indent=2),
             metadata=result,
         )
+
+
+class ProposalParams(BaseModel):
+    run_id: str
+    action: Literal["preview", "recover", "refresh", "apply", "park", "discard"]
+    revision: str | None = Field(None, description="Exact revision from preview, required for apply or discard.")
+
+
+class SubagentProposalTool(_SubagentRuntimeTool):
+    name = "subagent_proposal"
+    description = (
+        "Preview an Implementer patch for the user, apply its exact independently reviewed "
+        "revision to the working tree, refresh against a changed destination, or discard an unapplied proposal."
+    )
+    schema = ProposalParams
+
+    def is_mutating(self, params: dict[str, Any]) -> bool:
+        return params.get("action") in {"apply", "discard", "refresh", "park", "recover"}
+
+    def get_metadata(self, params: dict[str, Any]) -> ToolMetadata:
+        metadata = super().get_metadata(params)
+        metadata.supports_subagent_use = False
+        return metadata
+
+    async def get_confirmation(self, invocation: ToolInvocation) -> ToolConfirmation | None:
+        params = ProposalParams(**invocation.params)
+        if not self.is_mutating(invocation.params):
+            return None
+        try:
+            if params.action == "recover":
+                run = self._require_runtime().get_run(params.run_id)
+                if run and run.recoverable_worktree:
+                    return ToolConfirmation(
+                        tool_name=self.name,
+                        description=f"Recover the interrupted proposal for {run.run_id}.",
+                        params=invocation.params,
+                    )
+                return None
+            run, _ = self._require_runtime().preview_proposal(params.run_id)
+            if run.proposal is None or params.revision != run.proposal.get("revision"):
+                return None
+            root = Path(run.repository or invocation.cwd)
+            return ToolConfirmation(
+                tool_name=self.name,
+                description=f"{params.action.capitalize()} the reviewed proposal {params.revision} "
+                            f"for {run.run_id} in {root}.",
+                params=invocation.params,
+                affected_paths=[root / path for path in run.proposal["paths"]],
+            )
+        except (OSError, ValueError):
+            return None
+
+    async def execute(self, invocation: ToolInvocation) -> ToolResult:
+        params = ProposalParams(**invocation.params)
+        runtime = self._require_runtime()
+        try:
+            if params.action == "recover":
+                recovered = await runtime.recover_proposal(params.run_id)
+                return ToolResult.success_result(
+                    "Recovered the saved worktree. Review any partial proposal before applying.",
+                    metadata={"proposal": recovered.proposal},
+                )
+            run, patch = runtime.preview_proposal(params.run_id)
+            if params.action == "preview":
+                return ToolResult.success_result(
+                    patch.decode(errors="replace"),
+                    metadata={"proposal": run.proposal, "run_id": run.run_id},
+                )
+            if not params.revision:
+                raise ValueError("Preview the proposal and pass its exact revision.")
+            if params.action == "refresh":
+                refreshed = await runtime.refresh_proposal(params.run_id, params.revision)
+                return ToolResult.success_result(
+                    "Refreshed the effective patch. Run an independent review on the new revision.",
+                    metadata={"proposal": refreshed.proposal},
+                )
+            if params.action == "park":
+                runtime.park_proposal(params.run_id, params.revision)
+                return ToolResult.success_result("Proposal parked. Its write scope is available.")
+            if params.action == "discard":
+                runtime.discard_proposal(params.run_id, params.revision)
+                return ToolResult.success_result("Proposal discarded.", metadata={"proposal": run.proposal})
+            paths = await runtime.apply_proposal(params.run_id, params.revision)
+            return ToolResult.success_result(
+                "Applied the reviewed proposal:\n" + "\n".join(paths),
+                metadata={"proposal": run.proposal, "changed_paths": paths},
+                file_diffs=runtime.applied_diffs(params.run_id, params.revision),
+            )
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            return ToolResult.error_result(str(error))

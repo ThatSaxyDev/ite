@@ -1,137 +1,41 @@
 # Subagents
 
-Subagents are specialized AI agents that handle specific tasks independently. They run in parallel and return structured results to the main agent.
+The main agent delegates work to specialists when parallel investigation, implementation, or review would help. You can also request it in plain language, for example, “Have a separate agent review this patch for regressions.” iTE chooses a profile and prepares the assignment.
 
-## What Are Subagents?
+## Inspect and control assignments
 
-Subagents extend iTE's capabilities by delegating complex tasks to specialist agents:
+Open `/agents` to see the current chat's work. Reup shows live groups in the conversation and updates them as agents run, wait, or finish. Press Enter on a group to inspect its assignments.
 
-- **Security Auditor** — Audits code for vulnerabilities
-- **Code Reviewer** — Reviews code changes for quality
-- **Codebase Investigator** — Explores and summarizes code structure
-- **Tooling Guardian** — Audits tool configurations
-- **Verification Reviewer** — Validates changes against regression risks
-- **Init Investigator** — Generates AGENTS.md by analyzing projects
+| Command | What it does |
+| --- | --- |
+| `/agents inspect agent_012` | Show the brief, scope, activity, findings, and any patch. |
+| `/agents steer agent_012 Focus on login retry behavior` | Queue a correction for delivery to the selected agent. |
+| `/agents stop agent_012` | Stop one queued or running assignment. |
+| `/agents stop --group group_005` | Stop queued and running assignments in one group. |
 
-## Using Subagents
+Stopping preserves saved findings and changes. Ask the main agent to retry an interrupted assignment.
 
-### Listing Available Subagents
+## Delegated implementation
 
-```
-/subagent list
-```
+An Implementer can create, read, update, rename, or delete files within its grant in an isolated Git worktree. Its patch goes to an independent Reviewer, and the main agent applies the approved revision through the session's permission flow. The apply result enters the normal change history and leaves existing staged work staged. If relevant destination files have changed, the main agent can refresh a mergeable proposal and send the new revision for review. Conflicts remain visible for resolution.
 
-### Spawning a Subagent
+## Concurrency
 
-```
-spawn_subagent subagent="security_auditor" goal="Audit the authentication module"
-```
+A session defaults to **4 active subagents**, including **up to 2 active Implementers**. The configurable maxima are **16 total** and **8 writers**. Disjoint work can run while overlapping writes wait for the earlier proposal to be integrated or discarded. The batch submission limit is eight requests.
 
-### Parallel Execution
-
-Spawn multiple subagents at once:
-
-```
-spawn_subagents requests=[
-  {subagent: "code_reviewer", goal: "Review PR changes"},
-  {subagent: "security_auditor", goal: "Check for SQL injection risks"}
-]
-```
-
-### Waiting for Results
-
-```
-wait_subagent run_ids=["run_abc123"] return_when="all_completed" timeout_seconds=300
-```
-
-## Built-in Subagents
-
-| Subagent | Purpose |
-|----------|---------|
-| `security_auditor` | Security vulnerability analysis |
-| `code_reviewer` | Code quality review |
-| `codebase_investigator` | Explore code structure and patterns |
-| `tooling_guardian` | Validate tool configurations |
-| `verification_reviewer` | Regression-focused change validation |
-| `init_investigator` | Generate AGENTS.md for projects |
-
-## Creating Custom Subagents
-
-Use `/subagent create` to define custom subagents interactively:
-
-1. **Name** — Unique identifier (no spaces)
-2. **Description** — What the subagent does
-3. **Goal Prompt** — System instructions for the specialist
-4. **Allowed Tools** — Which tools the subagent can use (empty = all)
-
-Custom subagents are saved to `.ite/subagents/<name>.toml`.
-
-### Example Subagent Configuration
+Tune these settings using iTE configuration.
 
 ```toml
-name = "api_tester"
-description = "Tests API endpoints and validates responses"
-allowed_tools = ["http_request", "read_file", "write_file"]
-
-goal_prompt = """
-You are an API testing specialist. Your job is to:
-1. Read API specifications from the codebase
-2. Test endpoints using http_request
-3. Validate responses against expected schemas
-4. Report findings in a structured format
-"""
+subagent_delegation = "automatic"
+subagent_max_active = 4
+subagent_max_writers = 2
+subagent_token_budget = 500000
 ```
 
-## Deleting Subagents
+With `explicit`, ask the main agent to delegate. With `off`, existing work stays visible and controllable. The token budget uses provider-reported usage to gate further dispatch.
 
-```
-/subagent delete <name>
-```
+## Profiles
 
-## Subagent Runtime
+`/subagent list` shows available profiles. `/subagent create` and `/subagent delete <name>` manage custom workspace profiles in `.ite/subagents/`. Configure local inspection tools for custom readers. Scoped writes use the Implementer workflow.
 
-- Subagents run with **isolated context**
-- **Limited tool access** based on configuration
-- Results returned as **structured output**
-- Can be **cancelled** if no longer needed
-
-## Best Practices
-
-1. **Use for parallelizable tasks** — Multiple independent reviews, audits, or searches
-2. **Keep goals specific** — Clear, focused tasks get better results
-3. **Limit tools when possible** — Reduces risk and improves performance
-4. **Set appropriate timeouts** — Match timeout to task complexity
-
-## Example Workflows
-
-### Security Review
-
-```
-# Spawn security audit
-spawn_subagent subagent="security_auditor" goal="Audit src/auth/ for vulnerabilities"
-
-# Wait for results
-wait_subagent run_ids=["..."] return_when="all_completed"
-```
-
-### Pre-Commit Validation
-
-```
-# Parallel validation
-spawn_subagents requests=[
-  {subagent: "code_reviewer", goal: "Review changes in src/"},
-  {subagent: "verification_reviewer", goal: "Check for regression risks"}
-]
-```
-
-### Project Initialization
-
-```
-/init
-```
-
-This spawns `init_investigator` to analyze your project and create AGENTS.md.
-
----
-
-[Back to commands →](commands.md)
+[Subagents v2 design](design/subagents-v2.md)

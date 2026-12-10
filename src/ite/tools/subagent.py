@@ -176,6 +176,7 @@ class SubagentTool(Tool):
         tool_calls: list[str],
         agent=None,
         progress_callback: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
+        take_instructions=None,
     ) -> tuple[str, str | None, str | None, str | None, int]:
         from ite.agent.events import AgentEventType
         from ite.agent.agent import Agent
@@ -200,11 +201,27 @@ class SubagentTool(Tool):
                     )
                     if maybe is not None:
                         await maybe
-            async for event in run_agent.run(prompt):
+            if take_instructions is not None:
+                prompt_suffix = take_instructions()
+            else:
+                prompt_suffix = ""
+            async for event in run_agent.run(prompt + prompt_suffix):
+                if take_instructions is not None and event.type == AgentEventType.TOOL_CALL_COMPLETE:
+                    instruction = take_instructions()
+                    if instruction and run_agent.session and run_agent.session.context_manager:
+                        run_agent.session.context_manager.add_system_message(
+                            "User follow-up for this assignment:" + instruction
+                        )
+                if event.type == AgentEventType.MODEL_REQUEST_END and progress_callback is not None:
+                    maybe = progress_callback({"phase": "usage", "tokens": event.data.get("total_tokens", 0)})
+                    if maybe is not None:
+                        await maybe
                 if event.type == AgentEventType.TOOL_CALL_START:
                     tool_name = event.data.get("name")
                     tool_calls.append(tool_name)
-                    if tool_name == "read_file":
+                    if tool_name == "read_file" or (
+                        tool_name == "assignment_files" and event.data.get("arguments", {}).get("action") == "read"
+                    ):
                         arguments = event.data.get("arguments", {})
                         read_calls[str(event.data.get("call_id"))] = str(
                             next((arguments[key] for key in ("path", "file", "file_path", "filepath", "target") if arguments.get(key)), "")
@@ -490,6 +507,7 @@ MANDATORY DIRECTIVE FOR INITIALIZATION:
         self,
         invocation: ToolInvocation,
         progress_callback: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
+        *, workspace=None, reviewer: bool = False, take_instructions=None, can_write=None,
     ) -> ToolResult:
         class _InactiveSubagentTimeout(Exception):
             pass
@@ -522,6 +540,37 @@ MANDATORY DIRECTIVE FOR INITIALIZATION:
         if is_init_revision:
             config_dict["allowed_tools"] = ["read_file"]
 
+        config_dict["subagent_worker"] = True
+        config_dict["mcp_servers"] = {}
+        config_dict["hooks_enabled"] = False
+        if workspace is not None:
+            config_dict["cwd"] = str(workspace.root)
+            config_dict["project_roots"] = [str(workspace.root)]
+            config_dict["allowed_tools"] = ["assignment_files"]
+            # The session authorizes the assignment's grant before creating the worker.
+            # The private file tool independently validates every operation and path.
+            config_dict["permissions"] = "automatic"
+        elif self.config.allowed_tools is not None:
+            config_dict["allowed_tools"] = [
+                name for name in (config_dict.get("allowed_tools") or ())
+                if name in self.config.allowed_tools
+            ]
+        if workspace is None:
+            config_dict["sandbox"]["allowed_paths"] = []
+            config_dict["project_roots"] = [str(invocation.cwd)]
+            config_dict["permissions"] = "automatic"
+            local_reads = {"read_file", "grep", "glob", "list_dir", "read_json", "read_toml", "read_yaml"}
+            config_dict["allowed_tools"] = sorted(
+                local_reads.intersection(config_dict.get("allowed_tools") or ())
+            )
+        if workspace is not None:
+            from ite.agent.subagent_workspace import scoped_instructions
+
+            instructions = scoped_instructions(
+                workspace, existing=config_dict.get("developer_instructions") or "",
+                max_bytes=self.config.agents_max_bytes,
+            )
+            config_dict["developer_instructions"] = instructions
         subagent_config = Config(**config_dict)
 
         all_tool_calls: list[str] = []
@@ -613,7 +662,14 @@ MANDATORY DIRECTIVE FOR INITIALIZATION:
 
         from ite.agent.agent import Agent
 
-        async with Agent(subagent_config) as child_agent:
+        child = Agent(subagent_config)
+        if workspace is not None and child.session is not None:
+            from ite.agent.subagent_workspace import AssignmentFiles
+
+            child.session.tool_registry.register(
+                AssignmentFiles(subagent_config, workspace, reviewer=reviewer, can_write=can_write)
+            )
+        async with child as child_agent:
             if child_agent.session is not None:
                 child_session_id = child_agent.session.session_id
                 await tracked_progress(
@@ -631,6 +687,14 @@ MANDATORY DIRECTIVE FOR INITIALIZATION:
                     goal=params.goal,
                     prior_attempts=prior_attempts,
                 )
+                if workspace is not None:
+                    prompt += "\nRead scope: " + ", ".join(workspace.read_scopes)
+                    prompt += (
+                        "\nUse assignment_files for this isolated checkout. Read the relevant "
+                        "repository instructions. "
+                        + ("Record the final verdict with assignment_files action=review."
+                           if reviewer else "Use the granted file operations and describe the changes.")
+                    )
                 try:
                     runner_kwargs: dict[str, Any] = {
                         "prompt": prompt,
@@ -645,6 +709,8 @@ MANDATORY DIRECTIVE FOR INITIALIZATION:
                         runner_kwargs["agent"] = child_agent
                     if "progress_callback" in parameters:
                         runner_kwargs["progress_callback"] = tracked_progress
+                    if "take_instructions" in parameters:
+                        runner_kwargs["take_instructions"] = take_instructions
                     last_progress_at = progress_loop.time()
                     runner_task = asyncio.create_task(self._run_subagent_agent(**runner_kwargs))
                     absolute_deadline = (
@@ -828,7 +894,7 @@ MANDATORY DIRECTIVE FOR INITIALIZATION:
                 self.clear_live_progress(live_call_id)
             return ToolResult.error_result(
                 output=output,
-                error=f"Sub-agent '{self.definition.name}' failed",
+                error=f"Sub-agent '{self.definition.name}' failed: {error}",
                 metadata=metadata,
             )
 
@@ -938,9 +1004,19 @@ Return concise findings and executable next actions.""",
 )
 
 
+IMPLEMENTER = SubagentDefinition(
+    name="implementer",
+    description="Implements scoped CRUD in a managed worktree through spawn_subagent.",
+    goal_prompt="Complete the implementation brief using only the granted assignment file operations.",
+    allowed_tools=["read_file"],
+    retry_attempts=0,
+)
+
+
 def get_default_subagent_definitions() -> list[SubagentDefinition]:
     return [
         CODEBASE_INVESTIGATOR,
+        IMPLEMENTER,
         CODE_REVIEWER,
         TOOLING_GUARDIAN,
         INIT_INVESTIGATOR,

@@ -171,6 +171,8 @@ class SubagentRuntimeToolTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(waited.success, msg=waited.error)
         self.assertEqual(waited.metadata["runs"][0]["status"], "cancelled")
+        self.assertEqual(self.runtime.metrics()["totals"]["cancelled"], 1)
+        self.assertFalse(self.runtime.has_active_workers)
 
     async def test_spawn_subagent_falls_back_to_codebase_investigator_for_unknown_name(self) -> None:
         tool = self.registry.get("subagent_codebase_investigator")
@@ -365,7 +367,7 @@ class SubagentRuntimeToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spawned.metadata["max_batch_size"], 8)
         self.assertEqual(spawned.metadata["requested_count"], 9)
 
-    async def test_runtime_prunes_finished_tasks(self) -> None:
+    async def test_runtime_releases_finished_workers(self) -> None:
         tool = self.registry.get("subagent_codebase_investigator")
         assert tool is not None
 
@@ -405,17 +407,47 @@ class SubagentRuntimeToolTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         run_id = spawned.metadata["run"]["run_id"]
-        self.assertIn(run_id, self.runtime._tasks)
-
-        waited = await wait.execute(
-            ToolInvocation(
-                params={"run_ids": [run_id], "timeout_seconds": 1, "return_when": "all_completed"},
-                cwd=self.cwd,
-            )
-        )
+        async with asyncio.timeout(1):
+            while self.runtime.has_active_workers:
+                await asyncio.sleep(0.01)
+        waited = await wait.execute(ToolInvocation(
+            params={"run_ids": [run_id], "timeout_seconds": 0, "return_when": "all_completed"},
+            cwd=self.cwd,
+        ))
         self.assertTrue(waited.success, msg=waited.error)
-        await asyncio.sleep(0)
-        self.assertNotIn(run_id, self.runtime._tasks)
+        self.assertEqual(waited.metadata["completed_run_ids"], [run_id])
+        self.assertEqual(waited.metadata["runs"][0]["status"], "completed")
+        self.assertFalse(self.runtime.has_active_workers)
+
+    async def test_first_completed_returns_when_a_selected_run_already_finished(self) -> None:
+        tool = self.registry.get("subagent_codebase_investigator")
+        assert tool is not None
+
+        async def execute(invocation: ToolInvocation, progress_callback=None) -> ToolResult:
+            if invocation.params["goal"] == "keep waiting":
+                await asyncio.Event().wait()
+            return ToolResult.success_result("{}")
+
+        tool._execute_with_progress = execute  # type: ignore[method-assign]
+        finished, _ = await self.runtime.spawn(
+            subagent="codebase_investigator", goal="finish", parent_tool_call_id=None
+        )
+        await self.runtime.wait(
+            run_ids=[finished.run_id], timeout_seconds=1, return_when="all_completed"
+        )
+        pending, _ = await self.runtime.spawn(
+            subagent="codebase_investigator", goal="keep waiting", parent_tool_call_id=None
+        )
+
+        async with asyncio.timeout(1):
+            result = await self.runtime.wait(
+                run_ids=[finished.run_id, pending.run_id],
+                timeout_seconds=10,
+                return_when="first_completed",
+            )
+
+        self.assertEqual(result["completed_run_ids"], [finished.run_id])
+        self.assertEqual(result["pending_run_ids"], [pending.run_id])
 
     async def test_runtime_prunes_old_terminal_runs(self) -> None:
         tool = self.registry.get("subagent_codebase_investigator")
@@ -462,16 +494,16 @@ class SubagentRuntimeToolTests(unittest.IsolatedAsyncioTestCase):
                     cwd=self.cwd,
                 )
             )
-            run_ids.append(spawned.metadata["run"]["run_id"])
-
-        waited = await wait.execute(
-            ToolInvocation(
-                params={"run_ids": run_ids, "timeout_seconds": 1, "return_when": "all_completed"},
-                cwd=self.cwd,
+            run_id = spawned.metadata["run"]["run_id"]
+            run_ids.append(run_id)
+            waited = await wait.execute(
+                ToolInvocation(
+                    params={"run_ids": [run_id], "timeout_seconds": 1, "return_when": "all_completed"},
+                    cwd=self.cwd,
+                )
             )
-        )
-        self.assertTrue(waited.success, msg=waited.error)
-        await asyncio.sleep(0)
+            self.assertTrue(waited.success, msg=waited.error)
+            self.assertEqual(waited.metadata["completed_run_ids"], [run_id])
 
         remaining = [run.run_id for run in self.runtime.list_runs()]
         self.assertEqual(len(remaining), 2)

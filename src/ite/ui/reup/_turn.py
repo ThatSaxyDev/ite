@@ -249,6 +249,7 @@ class TurnMixin:
             "transcript": transcript,
             "command_feed": list(self._remote_command_feed),
             "change_feed": list(self._remote_change_feed),
+            "delegated_work": session.subagent_runtime.live_state() if session else [],
         }
 
 
@@ -272,6 +273,10 @@ class TurnMixin:
 
 
     async def _submit_remote_prompt(self, message: str) -> None:
+        parts = message.strip().split(maxsplit=1)
+        if parts and parts[0].lower() == "/agents":
+            await self._run_command_inline(message)
+            return
         if self._is_turn_running and await self._send_active_shell_input(
             message,
             clear_composer=False,
@@ -874,6 +879,17 @@ class TurnMixin:
                     if isinstance(tool_ui.get("exit_code"), int)
                     else None,
                 )
+        session = self.agent.session if self.agent else None
+        if session:
+            from ite.ui.reup.subagents import DelegationGroup
+
+            runtime = session.subagent_runtime
+            mounted = {group.group_id for group in conversation.query(DelegationGroup)}
+            for group_id in dict.fromkeys(run.group_id for run in runtime.list_runs()):
+                if group_id and group_id not in mounted:
+                    group = DelegationGroup(runtime, group_id)
+                    await conversation.mount(group)
+                    group.refresh_group()
         self._refresh_empty_state()
 
         # Clean up hydration state
@@ -904,6 +920,23 @@ class TurnMixin:
         parts = command_line.split()
         if parts and parts[0].lower() in {"/approval", "/sandbox"}:
             self.post_notice("Commands", "This command has been removed. Use /permissions.")
+            return
+        if parts and parts[0].lower() == "/agents" and (
+            len(parts) == 1 or parts[1].lower() in {"inspect", "steer"} and len(parts) == 3
+        ):
+            from ite.ui.reup.subagents import AgentsScreen
+
+            if self.agent and self.agent.session:
+                runtime = self.agent.session.subagent_runtime
+                run_id = parts[2] if len(parts) == 3 else None
+                if run_id and not runtime.get_run(run_id):
+                    self.post_notice("Delegated work", "Unknown assignment.")
+                else:
+                    self.push_screen(AgentsScreen(
+                        runtime, run_id=run_id, focus_instruction=parts[1:2] == ["steer"],
+                    ))
+            else:
+                self.post_notice("Delegated work", "No delegated work in this chat.")
             return
         if parts and parts[0].lower() == "/init":
             worker = self._init_command_worker

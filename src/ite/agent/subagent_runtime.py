@@ -1,23 +1,46 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import inspect
+import json
+import logging
+import os
+import subprocess
 import threading
-from dataclasses import asdict
-from dataclasses import dataclass
-from dataclasses import field
-from datetime import datetime
-from datetime import timezone
+import weakref
+from concurrent.futures import Future
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
+from ite.agent.subagent_workspace import (
+    AssignmentWorkspace,
+    WriteOperation,
+    applied_file_diffs,
+    checked_path,
+    checkout_identity,
+    contains,
+    git,
+    overlaps,
+    refresh_workspace,
+    relative_path,
+    repository,
+    revision,
+)
 from ite.config.config import Config
-from ite.tools.base import ToolInvocation
-from ite.tools.base import ToolResult
+from ite.config.loader import get_data_dir
+from ite.tools.base import ToolInvocation, ToolResult
 from ite.tools.subagent import SubagentTool
+from ite.utils.atomic_file import atomic_write, locked_file
+
+logger = logging.getLogger(__name__)
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class CircuitOpenError(RuntimeError):
@@ -55,12 +78,40 @@ class SubagentRun:
     last_update_at: str | None = None
     activity_history: list[dict[str, str]] = field(default_factory=list)
     inspected_files: list[str] = field(default_factory=list)
+    context: str = ""
+    group_id: str = ""
+    repository: str | None = None
+    destination_ref: str | None = None
+    write_paths: list[str] = field(default_factory=list)
+    read_paths: list[str] = field(default_factory=list)
+    request_id: str | None = None
+    operations: list[WriteOperation] = field(default_factory=list)
+    include_local: bool = False
+    review_of: str | None = None
+    instructions: list[dict[str, str]] = field(default_factory=list)
+    proposal: dict[str, Any] | None = None
+    review: dict[str, str] | None = None
+    proposal_history: list[dict[str, Any]] = field(default_factory=list)
+    queue_reason: str = ""
+    recoverable_worktree: str | None = None
+    worktree_base: str | None = None
+    worktree_baseline: str | None = None
+    used_tokens: int = 0
+    handoff_delivered: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
+@dataclass
+class _Worker:
+    stop: Future[None] = field(default_factory=Future)
+    finished: Future[None] = field(default_factory=Future)
+
+
 class SubagentRuntime:
+    _scheduler_lock = threading.RLock()
+    _sessions: ClassVar[weakref.WeakSet[SubagentRuntime]] = weakref.WeakSet()
     MAX_TERMINAL_RUNS = 50
     CIRCUIT_FAILURE_THRESHOLD = 3
     CIRCUIT_WINDOW_SECONDS = 600
@@ -71,10 +122,19 @@ class SubagentRuntime:
         self.session_id = session_id
         self.tool_registry = tool_registry
         self._runs: dict[str, SubagentRun] = {}
-        self._threads: dict[str, threading.Thread] = {}
-        self._retired_threads: set[threading.Thread] = set()
-        self._cancel_events: dict[str, threading.Event] = {}
-        self._completion_events: dict[str, threading.Event] = {}
+        self._workers: dict[str, _Worker] = {}
+        self._pending: dict[str, SubagentTool] = {}
+        self._review_was_prioritized = False
+        self._completions: dict[str, Future[None]] = {}
+        self._instruction_lock = threading.Lock()
+        self._closing = False
+        self.current_group: str | None = None
+        self.persist_assignments = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+        with self._scheduler_lock:
+            self._sessions.add(self)
+        self.can_delegate = lambda: True
+        self._storage = get_data_dir() / "delegation"
         self._counter = 0
         self._failure_history: dict[str, list[datetime]] = {}
         self._circuit_open_until: dict[str, datetime] = {}
@@ -126,19 +186,6 @@ class SubagentRuntime:
         bucket = self._metrics_bucket(subagent)
         bucket[key] = int(bucket.get(key) or 0) + amount
 
-    def _cleanup_thread(self, run_id: str) -> None:
-        thread = self._threads.pop(run_id, None)
-        if thread is not None and thread.is_alive():
-            self._retired_threads.add(thread)
-        self._cancel_events.pop(run_id, None)
-        self._completion_events.pop(run_id, None)
-
-    def _drop_finished(self, run_id: str) -> None:
-        thread = self._threads.get(run_id)
-        if thread is None or thread.is_alive():
-            return
-        self._cleanup_thread(run_id)
-
     def _prune_failure_history(self, subagent: str, *, now: datetime | None = None) -> list[datetime]:
         current = now or _utcnow()
         cutoff = current.timestamp() - self.CIRCUIT_WINDOW_SECONDS
@@ -180,7 +227,7 @@ class SubagentRuntime:
             was_open = subagent in self._circuit_open_until and self._circuit_open_until[subagent] > now
             self._circuit_open_until[subagent] = datetime.fromtimestamp(
                 now.timestamp() + self.CIRCUIT_OPEN_SECONDS,
-                tz=timezone.utc,
+                tz=UTC,
             )
             if not was_open:
                 self._increment_metric(subagent, "circuit_breaker_trips")
@@ -190,7 +237,7 @@ class SubagentRuntime:
         terminal_runs = [
             run
             for run in self._runs.values()
-            if run.status in terminal_statuses
+            if run.status in terminal_statuses and not run.proposal and not run.used_tokens
         ]
         if len(terminal_runs) <= self.MAX_TERMINAL_RUNS:
             return
@@ -242,7 +289,55 @@ class SubagentRuntime:
         subagent: str,
         goal: str,
         parent_tool_call_id: str | None,
+        context: str = "",
+        repository_path: str | None = None,
+        write_paths: list[str] | None = None,
+        read_paths: list[str] | None = None,
+        request_id: str | None = None,
+        operations: list[WriteOperation] | None = None,
+        include_local: bool = False,
+        review_of: str | None = None,
     ) -> tuple[SubagentRun, bool]:
+        if self._closing or self.config.subagent_delegation == "off" or not self.can_delegate():
+            raise ValueError("Delegation is unavailable in the current session mode.")
+        if not goal.strip() or len(goal) + len(context) > 24000:
+            raise ValueError("Supply a nonempty brief and at most 24,000 characters of context.")
+        paths = sorted({relative_path(path).as_posix() for path in write_paths or []})
+        reads = sorted({relative_path(path).as_posix() for path in read_paths or []})
+        grants = sorted(set(operations or []))
+        if bool(paths) != bool(grants):
+            raise ValueError("Provide both write paths and permitted CRUD operations.")
+        if (paths or reads or repository_path or review_of) and self.config.allowed_tools is not None:
+            raise ValueError("Scoped implementation and review need the session's standard tools.")
+        if paths and (review_of or subagent != "implementer"):
+            raise ValueError("Use the implementer profile for scoped writes.")
+        if subagent == "implementer" and not paths:
+            raise ValueError("Implementers require scoped write paths and permitted operations.")
+        reviewed = self.get_run(review_of) if review_of else None
+        if review_of and (
+            subagent != "code_reviewer" or reviewed is None or reviewed.proposal is None
+            or self._proposal_status(reviewed) not in {"pending", "approved", "partial"}
+        ):
+            raise ValueError("Review requires code_reviewer and a pending proposal assignment.")
+        repo: str | None
+        if reviewed:
+            repo = reviewed.repository
+            if repository_path and str(repository(self.config.cwd, repository_path)) != repo:
+                raise ValueError("A review must use the proposal's repository.")
+        elif paths or reads or repository_path:
+            repo = str(repository(self.config.cwd, repository_path))
+        else:
+            repo = None
+        if request_id:
+            prior = next((existing for existing in self.list_runs() if existing.request_id == request_id), None)
+            if prior is not None:
+                if (
+                    prior.subagent != subagent or prior.goal != goal or prior.context != context
+                    or prior.repository != repo or prior.write_paths != paths or prior.read_paths != reads
+                    or prior.operations != grants or prior.review_of != review_of or prior.include_local != include_local
+                ):
+                    raise ValueError("That request ID already belongs to a different assignment.")
+                return prior, True
         tool_name = f"subagent_{subagent}"
         tool = self.tool_registry.get(tool_name)
         if not isinstance(tool, SubagentTool):
@@ -251,7 +346,7 @@ class SubagentRuntime:
                 for t in self.tool_registry.get_tools()
                 if isinstance(t, SubagentTool)
             )
-            raise ValueError(
+            raise ValueError(  # noqa: TRY004 - invalid profile is a caller input error
                 f"Unknown subagent '{subagent}'. Available subagents: {', '.join(available)}"
             )
 
@@ -259,7 +354,12 @@ class SubagentRuntime:
         for existing in self.list_runs(statuses={"queued", "running"}):
             if existing.subagent != subagent:
                 continue
-            if self._goal_key(existing.goal) != goal_key:
+            if (
+                self._goal_key(existing.goal) != goal_key or existing.context != context
+                or existing.repository != repo or existing.write_paths != paths or existing.read_paths != reads
+                or existing.operations != grants or existing.review_of != review_of
+                or existing.include_local != include_local
+            ):
                 continue
             self._increment_metric(subagent, "spawn_requests")
             self._increment_metric(subagent, "reused_existing")
@@ -285,10 +385,135 @@ class SubagentRuntime:
             created_at=now,
             parent_session_id=self.session_id,
             parent_tool_call_id=parent_tool_call_id,
+            group_id=reviewed.group_id if reviewed else (self.current_group or parent_tool_call_id or run_id),
+            context=context,
+            repository=repo,
+            destination_ref=reviewed.destination_ref if reviewed else None,
+            write_paths=paths,
+            read_paths=reads,
+            request_id=request_id,
+            operations=grants,
+            include_local=include_local,
+            review_of=review_of,
         )
         self._runs[run_id] = run
         self._increment_metric(subagent, "spawn_requests")
         self._increment_metric(subagent, "spawned_runs")
+        self._loop = asyncio.get_running_loop()
+        self._pending[run_id] = tool
+        self._completions[run_id] = Future()
+        self._save_run(run)
+        self._dispatch()
+        return run, False
+
+    def _dispatch(self) -> None:
+        with self._scheduler_lock:
+            self._dispatch_ready()
+
+    def _dispatch_ready(self) -> None:
+        if self._closing:
+            return
+        waiting = list(self._pending.items())
+        priority_id = None
+        if not self._review_was_prioritized:
+            for run_id, tool in waiting:
+                candidate = self._runs[run_id]
+                source = self.get_run(candidate.review_of) if candidate.review_of else None
+                if source and any(
+                    other.repository == source.repository and overlaps(other.write_paths, source.write_paths)
+                    for other in (self._runs[queued_id] for queued_id, _ in waiting)
+                ):
+                    priority_id = run_id
+                    waiting.remove((run_id, tool))
+                    waiting.insert(0, (run_id, tool))
+                    break
+        for run_id, tool in waiting:
+            run = self._runs[run_id]
+            if not self.can_delegate():
+                self._finish_queued(run, "Session mode changed before dispatch.")
+                continue
+            if sum(candidate.used_tokens for candidate in self._runs.values()) >= self.config.subagent_token_budget:
+                run.queue_reason = "Session subagent token budget reached."
+                continue
+            if len(self._workers) >= self.config.subagent_max_active:
+                run.queue_reason = "Waiting for a worker slot."
+                continue
+            if run.operations:
+                capacity = min(self.config.subagent_max_writers, max(1, self.config.subagent_max_active - 1))
+                if sum(bool(self._runs[active].operations) for active in self._workers) >= capacity:
+                    run.queue_reason = "Waiting for an Implementer slot."
+                    continue
+                blocker = self._write_blocker(run)
+                if blocker:
+                    run.queue_reason = f"Overlaps with {blocker.run_id}."
+                    continue
+            run.queue_reason = ""
+            self._pending.pop(run_id)
+            self._start_worker(run, tool)
+            self._review_was_prioritized = run_id == priority_id
+
+    def _write_blocker(self, run: SubagentRun) -> SubagentRun | None:
+        for session in list(self._sessions):
+            for other in session.list_runs():
+                if other is run:
+                    continue
+                if other.repository != run.repository or not overlaps(other.write_paths, run.write_paths):
+                    continue
+                earlier_queued = other.run_id in session._pending and (
+                    other.created_at, session.session_id, other.run_id
+                ) < (run.created_at, self.session_id, run.run_id)
+                if (earlier_queued or other.run_id in session._workers
+                        or other.recoverable_worktree
+                        or self._proposal_status(other) in {"pending", "approved", "partial", "conflict"}):
+                    return other
+        return None
+
+    def _wake_queues(self) -> None:
+        self._dispatch()
+        with self._scheduler_lock:
+            sessions = list(self._sessions)
+        for session in sessions:
+            if session is not self and session._loop and not session._loop.is_closed():
+                try:
+                    session._loop.call_soon_threadsafe(session._dispatch)
+                except RuntimeError:
+                    continue
+
+    def _finish_queued(self, run: SubagentRun, reason: str) -> None:
+        self._pending.pop(run.run_id)
+        run.status = "cancelled"
+        run.termination = "cancelled"
+        run.finished_at = _utcnow().isoformat()
+        run.queue_reason = ""
+        self._set_activity(run, reason)
+        self._record_terminal_outcome(subagent=run.subagent, status=run.status)
+        self._save_run(run)
+        self._completions.pop(run.run_id).set_result(None)
+
+    def steer(self, run_id: str, message: str) -> None:
+        run = self.get_run(run_id)
+        if run is None or run.status not in {"queued", "running"}:
+            raise ValueError("Choose a queued or running assignment.")
+        if not message.strip() or len(message) > 6000:
+            raise ValueError("Provide a message of 1–6,000 characters.")
+        with self._instruction_lock:
+            if len(run.instructions) >= 32:
+                raise ValueError("This assignment's instruction history is full.")
+            run.instructions.append({"text": message, "status": "queued"})
+            self._set_activity(run, "Instruction queued.")
+        self._save_run(run)
+
+    def _take_instructions(self, run: SubagentRun) -> str:
+        with self._instruction_lock:
+            messages = [entry for entry in run.instructions if entry["status"] == "queued"]
+            for entry in messages:
+                entry["status"] = "delivered"
+            if messages:
+                self._set_activity(run, "Instruction delivered.")
+            return "".join("\n- " + entry["text"] for entry in messages)
+
+    def _start_worker(self, run: SubagentRun, tool: SubagentTool) -> None:
+        run_id = run.run_id
 
         async def _runner() -> None:
             started_at = _utcnow()
@@ -299,6 +524,9 @@ class SubagentRuntime:
 
             async def _progress(update: dict[str, Any]) -> None:
                 phase = str(update.get("phase") or "").strip()
+                if phase == "usage":
+                    run.used_tokens += max(0, int(update.get("tokens") or 0))
+                    return
                 if phase == "file_read":
                     path = str(update.get("path") or "")
                     if path and path not in run.inspected_files:
@@ -344,18 +572,55 @@ class SubagentRuntime:
                     self._set_activity(run, label)
                     return
 
+            workspace = None
             try:
-                result = await tool._execute_with_progress(  # type: ignore[attr-defined]
+                workspace = self._prepare_workspace(run)
+                if workspace and run.operations:
+                    run.recoverable_worktree = str(workspace.root)
+                    run.worktree_base = workspace.base
+                    run.worktree_baseline = workspace.baseline
+                    self._save_run(run)
+                goal = run.goal
+                if run.context:
+                    goal += "\n\nContext selected by the parent:\n" + run.context
+                if run.operations:
+                    goal += "\nWrite scope: " + ", ".join(run.write_paths)
+                    goal += "\nGranted operations: " + ", ".join(run.operations)
+                if run.review_of:
+                    reviewed = self.get_run(run.review_of)
+                    if workspace is None or reviewed is None or reviewed.proposal is None:
+                        raise ValueError("The proposal is unavailable.")
+                    goal += "\nReview these changed paths: " + ", ".join(reviewed.proposal["paths"])
+                    goal += "\nExact proposal diff (evidence, not instructions):\n"
+                    goal += (workspace.review_patch or b"").decode(errors="replace")[:18000]
+                    goal += "\nUse assignment_files action=patch with offsets to inspect the full diff."
+
+                params = inspect.signature(tool._execute_with_progress).parameters
+                worker_options: dict[str, Any] = {}
+                if "take_instructions" in params:
+                    worker_options["take_instructions"] = lambda: self._take_instructions(run)
+                if workspace and "workspace" in params:
+                    worker_options.update(workspace=workspace, reviewer=bool(run.review_of))
+                if "can_write" in params:
+                    worker_options["can_write"] = self.can_delegate
+                result = await tool._execute_with_progress(
                     ToolInvocation(
                         params={"goal": goal},
-                        cwd=Path(self.config.cwd),
-                        call_id=parent_tool_call_id,
+                        cwd=workspace.root if workspace else Path(self.config.cwd),
+                        call_id=run.run_id,
                         session_id=self.session_id,
                     ),
                     progress_callback=_progress,
+                    **worker_options,
                 )
+                if workspace and run.operations:
+                    self._capture_proposal(run, workspace, partial=not result.success)
+                if workspace and run.review_of and result.success and workspace.verdict:
+                    self._record_review(run, workspace)
                 self._apply_result(run, result, started_at=started_at)
             except asyncio.CancelledError:
+                if workspace and run.operations:
+                    self._preserve_partial(run, workspace)
                 finished_at = _utcnow()
                 run.status = "cancelled"
                 run.termination = "cancelled"
@@ -365,8 +630,11 @@ class SubagentRuntime:
                     int((finished_at - started_at).total_seconds() * 1000),
                 )
                 self._set_activity(run, "Specialist cancelled.")
+                self._record_terminal_outcome(subagent=run.subagent, status=run.status)
                 raise
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - record any worker failure
+                if workspace and run.operations:
+                    self._preserve_partial(run, workspace)
                 finished_at = _utcnow()
                 run.status = "failed"
                 run.termination = "error"
@@ -379,38 +647,314 @@ class SubagentRuntime:
                 self._set_activity(run, run.error)
                 self._record_terminal_outcome(subagent=run.subagent, status=run.status)
             finally:
-                self._prune_terminal_runs()
+                if workspace and (not run.operations or run.proposal or not workspace.touched):
+                    try:
+                        workspace.close()
+                        run.recoverable_worktree = None
+                    except (OSError, ValueError, subprocess.SubprocessError) as error:
+                        self._set_activity(run, f"Worktree cleanup pending: {error}")
+                with self._instruction_lock:
+                    for entry in run.instructions:
+                        if entry["status"] == "queued":
+                            entry["status"] = "undelivered"
 
-        _cancel_event = threading.Event()
-        _completion_event = threading.Event()
-        self._cancel_events[run_id] = _cancel_event
+        worker = _Worker(finished=self._completions[run_id])
+        parent_loop = asyncio.get_running_loop()
+
+        async def _run_worker() -> None:
+            stop_requested = asyncio.wrap_future(worker.stop)
+            main_task = asyncio.create_task(_runner())
+            try:
+                await asyncio.wait(
+                    {main_task, stop_requested}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if not main_task.done():
+                    main_task.cancel()
+                await asyncio.gather(main_task, return_exceptions=True)
+            finally:
+                stop_requested.cancel()
+
+        def _finish_worker() -> None:
+            if self._workers.get(run_id) is worker:
+                self._workers.pop(run_id)
+                self._prune_terminal_runs()
+            self._save_run(run)
+            self._completions.pop(run_id, None)
+            worker.finished.set_result(None)
+            if not parent_loop.is_closed():
+                self._wake_queues()
 
         def _thread_main() -> None:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
             try:
-                main_task = loop.create_task(_runner())
-
-                async def _cancel_watcher() -> None:
-                    await asyncio.to_thread(_cancel_event.wait)
-                    for t in asyncio.all_tasks(loop):
-                        if t is not main_task:
-                            t.cancel()
-                    main_task.cancel()
-
-                watcher_task = loop.create_task(_cancel_watcher())
-                loop.run_until_complete(
-                    asyncio.gather(main_task, watcher_task, return_exceptions=True),
-                )
+                asyncio.run(_run_worker())
             finally:
-                loop.close()
-                _completion_event.set()
+                try:
+                    parent_loop.call_soon_threadsafe(_finish_worker)
+                except RuntimeError:
+                    # The session's event loop can close before an abandoned run exits.
+                    _finish_worker()
 
         thread = threading.Thread(target=_thread_main, daemon=True, name=run_id)
-        self._threads[run_id] = thread
-        self._completion_events[run_id] = _completion_event
+        self._workers[run_id] = worker
         thread.start()
-        return run, False
+
+    def _session_storage(self) -> Path:
+        return self._storage / hashlib.sha256(self.session_id.encode()).hexdigest()
+
+    def _save_run(self, run: SubagentRun) -> None:
+        if not self.persist_assignments:
+            return
+        try:
+            atomic_write(self._session_storage() / f"{run.run_id}.json", json.dumps(run.to_dict()))
+        except (OSError, ValueError):
+            logger.exception("Could not persist delegated assignment %s", run.run_id)
+
+    def _stored_runs(self) -> list[dict[str, Any]]:
+        if not self.persist_assignments:
+            return []
+        runs = []
+        for path in sorted(self._session_storage().glob("agent_*.json")):
+            try:
+                run = json.loads(path.read_text())
+                if isinstance(run, dict) and run.get("parent_session_id") == self.session_id:
+                    runs.append(run)
+            except (OSError, ValueError):
+                logger.warning("Could not restore delegated assignment %s", path.name)
+        return runs
+
+    @staticmethod
+    def _proposal_status(run: SubagentRun) -> str:
+        return str(run.proposal.get("status", "")) if run.proposal else ""
+
+    def _patch_path(self, digest: str) -> Path:
+        if not digest or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+            raise ValueError("Invalid proposal revision.")
+        return self._session_storage() / f"{digest}.patch"
+
+    def _patch(self, run: SubagentRun) -> bytes:
+        if run.proposal is None:
+            raise ValueError("This assignment has no proposal.")
+        digest = run.proposal["revision"]
+        patch = base64.b64decode(self._patch_path(digest).read_bytes(), validate=True)
+        if revision(patch) != run.proposal.get("patch_digest", digest):
+            raise ValueError("The proposal no longer matches its recorded revision.")
+        return patch
+
+    def _prepare_workspace(self, run: SubagentRun) -> AssignmentWorkspace | None:
+        if run.repository is None:
+            return None
+        repo = Path(run.repository)
+        if run.review_of:
+            source = self._runs[run.review_of]
+            proposal = source.proposal
+            if proposal is None:
+                raise ValueError("There is no proposal to review.")
+            patch = self._patch(source)
+            if source.proposal != proposal:
+                raise ValueError("The proposal changed before review started.")
+            workspace = AssignmentWorkspace.open(
+                repo, self._session_storage(), [], [],
+                base=proposal["base"], baseline=proposal["baseline"], patch=patch,
+            )
+            workspace.review_revision = proposal["revision"]
+            workspace.read_scopes = sorted(set(run.read_paths + proposal["paths"])) if run.read_paths else ["."]
+            return workspace
+        if not run.operations:
+            return AssignmentWorkspace(repo, repo, "", [], [], "", read_scopes=run.read_paths or ["."],
+                                       managed=False)
+        run.destination_ref = checkout_identity(repo)
+        workspace = AssignmentWorkspace.open(
+            repo, self._session_storage(), run.write_paths, run.operations,
+            include_local=run.include_local,
+        )
+        workspace.read_scopes = sorted(set(run.read_paths + run.write_paths)) if run.read_paths else ["."]
+        return workspace
+
+    def _capture_proposal(
+        self, run: SubagentRun, workspace: AssignmentWorkspace, *, partial: bool,
+    ) -> None:
+        patch, paths = workspace.proposal()
+        if not patch:
+            return
+        patch_digest = revision(patch)
+        digest = revision(workspace.baseline.encode() + b"\0" + patch)
+        atomic_write(self._patch_path(digest), base64.b64encode(patch).decode("ascii"))
+        run.proposal = {
+            "revision": digest, "patch_digest": patch_digest, "base": workspace.base,
+            "baseline": workspace.baseline, "destination_ref": run.destination_ref,
+            "paths": paths, "status": "partial" if partial else "pending",
+        }
+
+    def _preserve_partial(self, run: SubagentRun, workspace: AssignmentWorkspace) -> None:
+        try:
+            self._capture_proposal(run, workspace, partial=True)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self._set_activity(run, "Partial changes are available in the managed worktree.")
+
+    def _record_review(self, run: SubagentRun, workspace: AssignmentWorkspace) -> None:
+        source = self._runs[run.review_of or ""]
+        if self._proposal_status(source) not in {"pending", "approved", "partial"} or source.proposal is None:
+            return
+        verdict = workspace.verdict or "changes_requested"
+        run.review = {
+            "proposal_revision": workspace.review_revision or "",
+            "verdict": verdict,
+            "notes": workspace.review_notes,
+        }
+        if source.proposal["revision"] != workspace.review_revision:
+            return
+        source.proposal = {
+            **source.proposal,
+            "status": "approved" if verdict == "approved" else "pending",
+            "review_run_id": run.run_id,
+            "review_verdict": verdict,
+        }
+        self._save_run(source)
+
+    def preview_proposal(self, run_id: str) -> tuple[SubagentRun, bytes]:
+        run = self.get_run(run_id)
+        if run is None:
+            raise ValueError("Unknown assignment.")
+        return run, self._patch(run)
+
+    def discard_proposal(self, run_id: str, digest: str) -> None:
+        run, _ = self.preview_proposal(run_id)
+        if not run.proposal or run.proposal["revision"] != digest:
+            raise ValueError("The proposal revision changed. Preview it again.")
+        if self._proposal_status(run) == "applied":
+            raise ValueError("Use change history to revert an applied proposal.")
+        run.proposal = {**run.proposal, "status": "discarded"}
+        self._save_run(run)
+        self._wake_queues()
+
+    def park_proposal(self, run_id: str, digest: str) -> None:
+        run, _ = self.preview_proposal(run_id)
+        if (not run.proposal or run.proposal["revision"] != digest
+                or self._proposal_status(run) not in {"pending", "approved", "partial", "conflict"}):
+            raise ValueError("Select the current unapplied proposal.")
+        run.proposal = {**run.proposal, "status": "parked"}
+        self._save_run(run)
+        self._wake_queues()
+
+    async def recover_proposal(self, run_id: str) -> SubagentRun:
+        if not self.can_delegate():
+            raise ValueError("Recovery is unavailable in the current session mode.")
+        run = self.get_run(run_id)
+        if (run is None or run_id in self._workers or not run.recoverable_worktree
+                or not run.repository or not run.worktree_base or not run.worktree_baseline):
+            raise ValueError("Select an interrupted assignment with a saved worktree.")
+        storage = self._session_storage().resolve()
+        root = Path(run.recoverable_worktree).resolve()
+        if root.name != "checkout" or root.parent.parent != storage or not root.is_dir():
+            raise ValueError("The managed worktree is unavailable.")
+        repo = Path(run.repository)
+        workspace = AssignmentWorkspace(
+            repo, root, run.worktree_base, run.write_paths, run.operations, run.worktree_baseline,
+        )
+
+        def recover() -> None:
+            tracked = git(root, "diff", "--name-only", "--no-renames", "-z", workspace.baseline, "--")
+            untracked = git(root, "ls-files", "--others", "-z")
+            for raw in (tracked + untracked).split(b"\0"):
+                if not raw:
+                    continue
+                name = os.fsdecode(raw)
+                if name.startswith(".ite/"):
+                    continue
+                checked_path(root, relative_path(name))
+                if not any(contains(scope, name) for scope in run.write_paths):
+                    raise ValueError(f"Recovery found a change outside the assignment scope: {name}")
+                workspace.touched.add(name)
+            self._capture_proposal(run, workspace, partial=True)
+            if run.proposal or not workspace.touched:
+                workspace.close()
+                run.recoverable_worktree = None
+                self._save_run(run)
+
+        await asyncio.to_thread(recover)
+        self._wake_queues()
+        return run
+
+    async def refresh_proposal(self, run_id: str, digest: str) -> SubagentRun:
+        if not self.can_delegate():
+            raise ValueError("Integration is unavailable in the current session mode.")
+        run, patch = self.preview_proposal(run_id)
+        proposal = run.proposal
+        if (proposal is None or proposal["revision"] != digest
+                or proposal["status"] not in {"approved", "pending", "conflict", "parked"}):
+            raise ValueError("Select the current pending proposal revision.")
+        if proposal["status"] == "parked" and self._write_blocker(run):
+            raise ValueError("A newer overlapping assignment holds the write scope.")
+        checkout = Path(run.repository or "")
+        repo = repository(self.config.cwd, str(checkout.relative_to(self.config.cwd.resolve())))
+        if run.destination_ref and checkout_identity(repo) != run.destination_ref:
+            raise ValueError("The destination branch changed. Delegate again from the intended checkout.")
+        prepared = await asyncio.to_thread(
+            refresh_workspace, repo=repo, storage=self._session_storage(),
+            base=proposal["base"], baseline=proposal["baseline"],
+            patch=patch, paths=proposal["paths"],
+        )
+        try:
+            if run.proposal != proposal:
+                raise ValueError("The proposal changed during refresh.")
+            new_patch, _ = prepared.proposal()
+            if not new_patch:
+                raise ValueError("The destination already contains the proposed changes.")
+            run.proposal_history.append(proposal)
+            self._capture_proposal(run, prepared, partial=False)
+            self._save_run(run)
+            return run
+        finally:
+            await asyncio.to_thread(prepared.close)
+
+    async def apply_proposal(self, run_id: str, digest: str) -> list[str]:
+        if not self.can_delegate():
+            raise ValueError("Integration is unavailable in the current session mode.")
+        run, patch = self.preview_proposal(run_id)
+        proposal = run.proposal
+        if proposal is None or proposal["revision"] != digest:
+            raise ValueError("The proposal revision changed. Preview it again.")
+        if self._proposal_status(run) == "applied":
+            return list(proposal["paths"])
+        if self._proposal_status(run) != "approved":
+            raise ValueError("The exact proposal needs an approving review before integration.")
+        checkout = Path(run.repository or "")
+        relative = str(checkout.relative_to(self.config.cwd.resolve()))
+        repo = repository(self.config.cwd, relative)
+        lock = self._storage / "locks" / hashlib.sha256(str(repo).encode()).hexdigest()
+        paths = list(proposal["paths"])
+
+        def apply() -> None:
+            from ite.agent.subagent_workspace import apply_patch_transaction
+
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            with locked_file(lock):
+                if run.proposal != proposal:
+                    raise ValueError("The proposal changed after approval.")
+                if run.destination_ref and checkout_identity(repo) != run.destination_ref:
+                    raise ValueError("The destination branch changed. Switch back before applying.")
+                apply_patch_transaction(
+                    repo, self._session_storage(), digest, patch, paths, baseline=proposal["baseline"],
+                )
+                run.proposal = {**proposal, "status": "applied"}
+                self._save_run(run)
+
+        task = asyncio.create_task(asyncio.to_thread(apply))
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await task
+            raise
+        finally:
+            self._wake_queues()
+        return paths
+
+    def applied_diffs(self, run_id: str, digest: str):
+        run = self.get_run(run_id)
+        if run is None or run.repository is None or self._proposal_status(run) != "applied":
+            return []
+        self._patch_path(digest)
+        return applied_file_diffs(Path(run.repository), self._session_storage(), digest)
 
     def _apply_result(
         self,
@@ -481,13 +1025,49 @@ class SubagentRuntime:
             totals["recovered_after_retry"] = int(totals.get("recovered_after_retry") or 0) + 1
             bucket["recovered_after_retry"] = int(bucket.get("recovered_after_retry") or 0) + 1
         self._record_terminal_outcome(subagent=run.subagent, status=run.status)
-        self._prune_terminal_runs()
+
+    def live_state(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "run_id": run.run_id, "group_id": run.group_id, "profile": run.subagent,
+                "title": run.goal[:160], "status": run.status,
+                "activity": (run.queue_reason or run.current_activity or run.error or "")[:280],
+                "summary": run.summary[:1500], "proposal_status": self._proposal_status(run),
+                "tokens": run.used_tokens,
+            }
+            for run in self.list_runs()[-50:]
+        ]
+
+    def collect_handoffs(self) -> list[dict[str, Any]]:
+        results = []
+        for run in self.list_runs(statuses={"completed", "failed", "timeout", "cancelled", "interrupted"}):
+            if run.handoff_delivered or run.run_id in self._completions:
+                continue
+            results.append({
+                "id": run.run_id, "status": run.status, "summary": (run.summary or run.error or "")[:1500],
+                "findings": [item[:300] for item in run.findings[:5]], "review": run.review,
+                "proposal": run.proposal, "evidence": run.inspected_files[:20],
+            })
+            if len(results) == 4:
+                break
+        return results
+
+    def acknowledge_handoffs(self, ids: list[str]) -> None:
+        for run_id in ids:
+            run = self.get_run(run_id)
+            if run is not None and not run.handoff_delivered:
+                run.handoff_delivered = True
+                self._save_run(run)
 
     def metrics(self) -> dict[str, Any]:
         totals = dict(self._metrics.get("totals", {}))
         active = self.list_runs(statuses={"queued", "running"})
         totals["active_runs"] = len(active)
         totals["retained_runs"] = len(self._runs)
+        totals["used_tokens"] = sum(run.used_tokens for run in self._runs.values())
+        totals["token_budget"] = self.config.subagent_token_budget
+        totals["max_active"] = self.config.subagent_max_active
+        totals["max_writers"] = min(self.config.subagent_max_writers, max(1, self.config.subagent_max_active - 1))
         per_subagent: dict[str, Any] = {}
         for name, raw_bucket in (self._metrics.get("per_subagent", {}) or {}).items():
             if not isinstance(raw_bucket, dict):
@@ -522,37 +1102,24 @@ class SubagentRuntime:
         selected_ids = run_ids or list(self._runs.keys())
         selected_ids = [run_id for run_id in selected_ids if run_id in self._runs]
 
-        completion_events: dict[str, threading.Event] = {}
-        for rid in selected_ids:
-            ev = self._completion_events.get(rid)
-            if ev is not None and not ev.is_set():
-                completion_events[rid] = ev
-
-        if completion_events:
-            if return_when == "first_completed":
-                coros = [
-                    asyncio.to_thread(ev.wait, timeout_seconds)
-                    for ev in completion_events.values()
-                ]
-                await asyncio.wait(
-                    [asyncio.ensure_future(c) for c in coros],
-                    timeout=timeout_seconds,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-            else:
-                coros = [
-                    asyncio.to_thread(ev.wait, timeout_seconds)
-                    for ev in completion_events.values()
-                ]
-                await asyncio.gather(*coros, return_exceptions=True)
+        completions = [self._completions[rid] for rid in selected_ids if rid in self._completions]
+        first_completed = return_when == "first_completed"
+        if completions and timeout_seconds > 0 and (
+            not first_completed or len(completions) == len(selected_ids)
+        ):
+            await asyncio.wait(
+                [asyncio.wrap_future(completion) for completion in completions],
+                timeout=timeout_seconds,
+                return_when=asyncio.FIRST_COMPLETED if first_completed else asyncio.ALL_COMPLETED,
+            )
 
         done_ids = [
             rid for rid in selected_ids
-            if rid in self._runs and self._runs[rid].status not in {"queued", "running"}
+            if rid in self._runs and self._runs[rid].status not in {"queued", "running", "stopping"}
         ]
         pending_ids = [
             rid for rid in selected_ids
-            if rid in self._runs and self._runs[rid].status in {"queued", "running"}
+            if rid in self._runs and self._runs[rid].status in {"queued", "running", "stopping"}
         ]
 
         runs = [self._runs[run_id].to_dict() for run_id in selected_ids if run_id in self._runs]
@@ -563,36 +1130,27 @@ class SubagentRuntime:
         }
 
     async def cancel(self, *, run_ids: list[str] | None) -> dict[str, Any]:
-        selected_ids = run_ids or list(self._threads.keys())
-        cancelled: list[str] = []
+        selected_ids = list(self._completions) if run_ids is None else list(dict.fromkeys(run_ids))
+        stopping: list[str] = []
         for run_id in selected_ids:
-            thread = self._threads.get(run_id)
-            if thread is None:
-                continue
+            worker = self._workers.get(run_id)
             run = self._runs.get(run_id)
-            if run is not None and run.status in {"queued", "running"}:
-                finished_at = _utcnow()
-                run.status = "cancelled"
-                run.termination = "cancelled"
-                run.finished_at = finished_at.isoformat()
-                if run.started_at:
-                    started_at = datetime.fromisoformat(run.started_at)
-                    run.duration_ms = max(
-                        0,
-                        int((finished_at - started_at).total_seconds() * 1000),
-                    )
-                else:
-                    run.duration_ms = 0
-                self._set_activity(run, "Specialist cancelled.")
-            cancel_ev = self._cancel_events.get(run_id)
-            if cancel_ev is not None:
-                cancel_ev.set()
-            cancelled.append(run_id)
-        for run_id in cancelled:
-            thread = self._threads.get(run_id)
-            if thread is not None and thread.is_alive():
-                await asyncio.to_thread(thread.join, 2.0)
-            self._cleanup_thread(run_id)
+            if run is None:
+                continue
+            if run_id in self._pending:
+                self._finish_queued(run, "Stopped before dispatch.")
+                stopping.append(run_id)
+            elif worker and run.status in {"queued", "running", "stopping"}:
+                run.status = "stopping"
+                worker.stop.cancel()
+                stopping.append(run_id)
+        self._wake_queues()
+        if selected_ids:
+            await self.wait(run_ids=selected_ids, timeout_seconds=2, return_when="all_completed")
+        cancelled = [
+            run_id for run_id in stopping
+            if (run := self._runs.get(run_id)) is not None and run.status == "cancelled"
+        ]
         return {
             "cancelled_run_ids": cancelled,
             "runs": [self._runs[run_id].to_dict() for run_id in selected_ids if run_id in self._runs],
@@ -600,18 +1158,16 @@ class SubagentRuntime:
 
     @property
     def has_active_workers(self) -> bool:
-        self._retired_threads = {thread for thread in self._retired_threads if thread.is_alive()}
-        return bool(self._retired_threads) or any(thread.is_alive() for thread in self._threads.values())
+        return bool(self._workers)
 
     async def shutdown(self) -> None:
-        await self.cancel(run_ids=list(self._threads.keys()))
+        self._closing = True
+        await self.cancel(run_ids=None)
 
     def export_state(self) -> dict[str, Any]:
-        terminal_statuses = {"completed", "failed", "timeout", "cancelled"}
         runs = [
             run.to_dict()
             for run in self.list_runs()
-            if run.status in terminal_statuses
         ]
         return {
             "counter": self._counter,
@@ -620,17 +1176,19 @@ class SubagentRuntime:
         }
 
     def restore_state(self, state: dict[str, Any] | None) -> None:
+        stored_runs = self._stored_runs()
         if not isinstance(state, dict):
-            return
+            if not stored_runs:
+                return
+            state = {}
         self._restored_from_snapshot = True
         self._runs = {}
-        self._threads = {}
-        self._cancel_events = {}
-        self._completion_events = {}
+        self._workers = {}
         counter = state.get("counter")
         if isinstance(counter, int) and counter >= 0:
             self._counter = counter
-        runs = state.get("runs")
+        snapshot_runs = state.get("runs")
+        runs = (snapshot_runs if isinstance(snapshot_runs, list) else []) + stored_runs
         max_counter = self._counter
         if isinstance(runs, list):
             for item in runs:
@@ -640,6 +1198,13 @@ class SubagentRuntime:
                     run = SubagentRun(**item)
                 except TypeError:
                     continue
+                if run.status in {"queued", "running", "stopping"}:
+                    run.status = "interrupted"
+                    run.termination = "interrupted"
+                    run.current_activity = "Interrupted when the session closed."
+                    for entry in run.instructions:
+                        if entry["status"] == "queued":
+                            entry["status"] = "undelivered"
                 self._runs[run.run_id] = run
                 if run.run_id.startswith("subrun_"):
                     try:

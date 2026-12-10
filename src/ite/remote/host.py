@@ -71,6 +71,7 @@ class HeadlessRuntimeHost:
     _session: Session | None = field(default=None, init=False)
     _agent: Agent | None = field(default=None, init=False)
     _server: RemoteRuntimeServer | None = field(default=None, init=False)
+    _delegation_task: asyncio.Task[None] | None = field(default=None, init=False)
     _run_state: HostRunState = field(default_factory=HostRunState, init=False)
     _turn_task: asyncio.Task[None] | None = field(default=None, init=False)
     # Last activity label broadcast to clients, so a change is published exactly
@@ -140,7 +141,20 @@ class HeadlessRuntimeHost:
         )
         server.ensure_identity()
         self._server = server
+        if self._delegation_task is None or self._delegation_task.done():
+            self._delegation_task = asyncio.create_task(self._watch_delegation())
         return server
+
+    async def _watch_delegation(self) -> None:
+        previous = None
+        while self._server is not None:
+            session = self._session
+            if session is not None and self._server.is_running:
+                state = (session.session_id, session.subagent_runtime.live_state())
+                if state != previous:
+                    previous = state
+                    await self._publish_state()
+            await asyncio.sleep(0.35)
 
     @property
     def server(self) -> RemoteRuntimeServer:
@@ -231,6 +245,7 @@ class HeadlessRuntimeHost:
                 # picker, a new thread). The client opens the matching modal.
                 "pending_command_ui": str(self._pending_command_ui or ""),
             },
+            "delegated_work": session.subagent_runtime.live_state() if session else [],
             "open_sessions": self._list_open_sessions(session_id, run_state),
             "transcript": transcript,
             "command_feed": list(self._command_feed),
@@ -932,6 +947,11 @@ class HeadlessRuntimeHost:
         return approved
 
     async def shutdown(self) -> None:
+        if self._delegation_task:
+            self._delegation_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._delegation_task
+            self._delegation_task = None
         await self.cancel_turn()
         await self.save_session()
         if self._server is not None:

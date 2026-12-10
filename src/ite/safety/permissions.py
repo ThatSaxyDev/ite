@@ -132,7 +132,16 @@ async def authorize_invocation(
         ToolKind.SHELL,
         ToolKind.NETWORK,
         ToolKind.MCP,
-    } or tool.name.startswith("subagent_")
+    } or (
+        tool.name.startswith("subagent_")
+        and (tool.name != "subagent_proposal" or tool.is_mutating(params))
+    ) or (
+        tool.name in {"spawn_subagent", "spawn_subagents"}
+        and any(
+            isinstance(request, dict) and request.get("write_paths")
+            for request in (params.get("requests") or [params])
+        )
+    )
     mutation = tool.is_mutating(params) and tool.name not in {
         "todos",
         "memory",
@@ -146,6 +155,15 @@ async def authorize_invocation(
     )
     if not confirm:
         return None, ()
+    if tool.name == "subagent_proposal" and mutation:
+        from ite.tools.base import ToolInvocation
+
+        confirmation = await tool.get_confirmation(ToolInvocation(params=params, cwd=cwd))
+        if confirmation is None:
+            return "Preview the current proposal and provide its exact revision.", ()
+        if manager is None or not await manager.request_confirmation(confirmation):
+            return "Approval declined or unavailable. Operation was not executed.", ()
+        return None, tuple(external)
     reason = "Approve this action once."
     if capability:
         reason += " Commands and integrations are not isolated by an OS sandbox."

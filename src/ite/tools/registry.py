@@ -210,7 +210,9 @@ class ToolRegistry:
         )
         tool = self.get(name)
 
-        if tool is None:
+        if tool is None or (
+            self.config.subagent_worker and name not in (self.config.allowed_tools or ())
+        ):
             available = sorted(t.name for t in self.get_tools())
             result = ToolResult.error_result(
                 f"Tool not found: {name}. Available tools: {', '.join(available)}",

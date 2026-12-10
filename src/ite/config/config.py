@@ -1,6 +1,6 @@
 from __future__ import annotations
 from pydantic import field_validator, model_validator
-from typing import Any, ClassVar
+from typing import Literal, Any, ClassVar
 import os
 import socket
 import re
@@ -354,6 +354,11 @@ class Config(BaseModel):
 
     max_turns: int = 100
     continue_past_max_turns: bool = True
+    subagent_delegation: Literal["automatic", "explicit", "off"] = "automatic"
+    subagent_token_budget: int = Field(default=500_000, ge=1_000)
+    subagent_max_active: int = Field(default=4, ge=1, le=16)
+    subagent_max_writers: int = Field(default=2, ge=1, le=8)
+    subagent_worker: bool = Field(default=False, exclude=True)
     init_max_turns: int = Field(default=40, ge=4, le=200)
     init_timeout_seconds: float = Field(default=600, ge=10, le=3600)
     agents_max_bytes: int = Field(default=256 * 1024, ge=4096, le=8 * 1024 * 1024)
