@@ -1,9 +1,12 @@
 import unittest
+import asyncio
 from unittest.mock import AsyncMock
 from unittest.mock import patch
 import httpx
 import base64
 import json
+from types import SimpleNamespace
+from typing import Any
 
 from ite.client.response import StreamEvent
 from ite.client.response import StreamEventType
@@ -73,6 +76,9 @@ class _FakeAsyncClient:
 
     async def __aexit__(self, exc_type, exc, tb):
         return False
+
+    async def aclose(self):
+        pass
 
     async def post(self, url, headers=None, json=None):
         self._capture.append({"url": url, "headers": headers or {}, "json": json or {}})
@@ -245,6 +251,101 @@ class LLMClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured[0]["json"]["payloadEncoding"], "base64json")
         self.assertEqual(captured[1]["json"]["model"], "moonshotai/kimi-k2.5")
         self.assertEqual(events[-1].type, StreamEventType.MESSAGE_COMPLETE)
+
+    async def test_cloud_stream_reuses_transport_and_refreshes_rejected_token_once(self) -> None:
+        client = LLMClient(self._bundled_config())
+        old = SimpleNamespace(api_url="http://127.0.0.1:4000", access_token="old")
+        new = SimpleNamespace(api_url=old.api_url, access_token="new")
+        captured = []
+        transport = _FakeAsyncClient(
+            capture=captured,
+            responses=[
+                _FakeResponse(status_code=401, payload={"error": {"code": "auth_required"}}),
+                _FakeResponse(),
+                _FakeResponse(),
+            ],
+        )
+        with (
+            patch("ite.client.llm_client.get_cloud_session", side_effect=[old, new, new]) as resolve,
+            patch("ite.client.llm_client.httpx.AsyncClient", return_value=transport) as make_client,
+        ):
+            for expected in (
+                [StreamEventType.RETRYING, StreamEventType.MESSAGE_COMPLETE],
+                [StreamEventType.MESSAGE_COMPLETE],
+            ):
+                events = [
+                    event.type async for event in client.chat_completion(
+                        [{"role": "user", "content": "hello"}]
+                    )
+                ]
+                self.assertEqual(events, expected)
+            await client.close()
+        make_client.assert_called_once()
+        self.assertEqual([r["headers"]["authorization"] for r in captured], [
+            "Bearer old", "Bearer new", "Bearer new",
+        ])
+        self.assertEqual(
+            [call.kwargs for call in resolve.call_args_list],
+            [
+                {"verify_access": False, "rejected_access_token": None},
+                {"verify_access": False, "rejected_access_token": "old"},
+                {"verify_access": False, "rejected_access_token": None},
+            ],
+        )
+
+    async def test_cloud_retries_stalled_headers_without_timing_out_stream_body(self) -> None:
+        client = LLMClient(self._bundled_config())
+        session = SimpleNamespace(api_url="http://localhost:4000", access_token="test")
+        cancelled = asyncio.Event()
+        attempts = 0
+
+        class SlowStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                await asyncio.sleep(0.03)
+                yield b'{"type":"start"}\n{"type":"message_complete","finishReason":"stop"}\n'
+
+        async def handle(_request):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+            return httpx.Response(200, stream=SlowStream())
+
+        client._cloud_client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        self.addAsyncCleanup(client.close)
+        with patch("ite.client.llm_client.CLOUD_RESPONSE_HEADERS_TIMEOUT", 0.02):
+            async with asyncio.timeout(3):
+                events = [
+                    event.type async for event in client._stream_cloud_inference_events(session, {})
+                ]
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(attempts, 2)
+        self.assertEqual(events, [StreamEventType.RETRYING, StreamEventType.MESSAGE_COMPLETE])
+
+    async def test_cloud_does_not_retry_disconnected_accepted_stream(self) -> None:
+        client = LLMClient(self._bundled_config())
+        session = SimpleNamespace(api_url="http://localhost:4000", access_token="test")
+        attempts = 0
+
+        class BrokenStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'{"type":"start"}\n'
+                raise httpx.RemoteProtocolError("disconnected")
+
+        async def handle(_request):
+            nonlocal attempts
+            attempts += 1
+            return httpx.Response(200, stream=BrokenStream())
+
+        client._cloud_client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        self.addAsyncCleanup(client.close)
+        with self.assertRaises(httpx.RemoteProtocolError):
+            async for _ in client._stream_cloud_inference_events(session, {}):
+                pass
+        self.assertEqual(attempts, 1)
 
     async def test_cloud_stream_http_error_hides_endpoint_and_status(self) -> None:
         config = self._bundled_config()
@@ -673,7 +774,8 @@ class LLMClientTests(unittest.IsolatedAsyncioTestCase):
             ):
                 events.append(event)
 
-        self.assertEqual(events[0].text_delta.content, "Recovered locally.")
+        self.assertEqual(events[0].type, StreamEventType.RETRYING)
+        self.assertEqual(events[1].text_delta.content, "Recovered locally.")
         self.assertEqual(events[-1].type, StreamEventType.MESSAGE_COMPLETE)
         self.assertEqual(client.config.model_name, "ollama/deepseek-r1")
         self.assertEqual(client.config.base_url, "http://localhost:11434/v1")

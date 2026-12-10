@@ -218,7 +218,7 @@ class StreamingMixin:
                 )
             return
         if fragment is not None:
-            await markdown_widget.type_fragment(fragment)
+            await markdown_widget.stream_fragment(fragment)
         else:
             await markdown_widget.finish_stream(animate=animate)
             if not markdown_widget.is_mounted:

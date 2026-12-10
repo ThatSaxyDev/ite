@@ -7,6 +7,8 @@ from openai import APIConnectionError
 import asyncio
 import base64
 import json
+import logging
+from contextlib import AsyncExitStack, aclosing
 from openai import RateLimitError
 from typing import AsyncGenerator
 from typing import Callable
@@ -25,6 +27,8 @@ from ite import __version__
 import httpx
 import ssl
 from datetime import datetime
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from ite.cloud import CloudSession
@@ -47,6 +51,7 @@ LEGACY_BUNDLED_MODEL_ALIASES: dict[str, str] = {
 CLOUD_AGENT_MAX_TOKENS_DEFAULT = 4_096
 CLOUD_AGENT_MAX_TOKENS_DEEPSEEK = 8_192
 CLOUD_TEXT_MAX_TOKENS = 1_200
+CLOUD_RESPONSE_HEADERS_TIMEOUT = 12.0
 
 
 def _is_deepseek_model_name(model_name: str) -> bool:
@@ -81,6 +86,7 @@ class LLMClient:
         session_provider: "CloudSessionProvider | None" = None,
     ) -> None:
         self._client: AsyncOpenAI | None = None
+        self._cloud_client: httpx.AsyncClient | None = None
         self._max_retries: int = 3
         self.config = config
         # Unset in the TUI (reads the operator's own login). A provisioned runtime
@@ -88,10 +94,24 @@ class LLMClient:
         # so no user login is ever stored on the host.
         self._session_provider = session_provider
 
-    def _resolve_cloud_session(self) -> "CloudSession | None":
+    def _resolve_cloud_session(
+        self,
+        *,
+        verify_access: bool = True,
+        rejected_access_token: str | None = None,
+    ) -> "CloudSession | None":
         if self._session_provider is not None:
             return self._session_provider()
-        return get_cloud_session(self.config)
+        return get_cloud_session(
+            self.config,
+            verify_access=verify_access,
+            rejected_access_token=rejected_access_token,
+        )
+
+    def _get_cloud_client(self) -> httpx.AsyncClient:
+        if self._cloud_client is None:
+            self._cloud_client = httpx.AsyncClient(timeout=300.0)
+        return self._cloud_client
 
     def get_client(self) -> AsyncOpenAI:
         if self._client is None:
@@ -325,6 +345,8 @@ class LLMClient:
         return "model" in field_errors and "messages" in field_errors
 
     def _format_cloud_transport_error(self, exc: httpx.HTTPError, endpoint: str) -> str:
+        if isinstance(exc, httpx.TimeoutException):
+            return "iTE Cloud did not respond in time. Please try again."
         return "iTE couldn’t connect right now. Please try again shortly."
 
     def _format_cloud_http_error(
@@ -448,6 +470,8 @@ class LLMClient:
             return "Your iTE session expired. Please sign in again."
         if code in {"rate_limited", "slow_down"}:
             return "Too many requests. Please try again shortly."
+        if code == "inference_admission_timeout":
+            return "iTE Cloud timed out checking access for this request. Please try again."
         if code == "unsupported_model":
             return "This model is unavailable. Choose another model and try again."
         if code == "invalid_request":
@@ -553,458 +577,228 @@ class LLMClient:
         request_payload: dict[str, Any],
     ) -> AsyncGenerator[StreamEvent, None]:
         endpoint = self._cloud_inference_endpoint(session)
-        max_attempts = min(self._max_retries + 1, 3)
-        last_error: httpx.HTTPError | None = None
+        retries_left = min(self._max_retries, 2)
+        retried_admission = False
+        backoff = 1.0
         use_encoded_payload = True
+        retried_auth = False
+        client = self._get_cloud_client()
 
-        for attempt in range(max_attempts):
-            emitted_event = False
+        while True:
+            admitted = False
+            received_headers = False
+            completed = False
             try:
-                async with httpx.AsyncClient(timeout=300.0) as client:
-                    async with client.stream(
-                        "POST",
-                        endpoint,
-                        headers=self._cloud_headers(session),
-                        json=self._encoded_cloud_request_payload(request_payload)
-                        if use_encoded_payload
-                        else request_payload,
-                    ) as response:
-                        if response.status_code != 200:
-                            body = await response.aread()
-                            try:
-                                payload = json.loads(body.decode("utf-8"))
-                            except (ValueError, UnicodeDecodeError):
-                                payload = {}
-                            if (
-                                use_encoded_payload
-                                and self._should_retry_plain_cloud_payload(
-                                    status_code=response.status_code,
-                                    payload=payload,
-                                )
-                            ):
-                                use_encoded_payload = False
-                                continue
-                            if (
-                                attempt < (max_attempts - 1)
-                                and self._is_retryable_cloud_failure(
-                                    response_status=response.status_code,
-                                    payload=payload,
-                                )
-                            ):
-                                await asyncio.sleep(2**attempt)
-                                continue
-                            yield StreamEvent(
-                                type=StreamEventType.ERROR,
-                                error=self._format_cloud_http_error(
-                                    status_code=response.status_code,
-                                    endpoint=endpoint,
-                                    payload=payload,
-                                    body=body,
-                                ),
-                                error_payload=payload,
-                            )
-                            return
-
-                        async for line in response.aiter_lines():
-                            if not line.strip():
-                                continue
-                            try:
-                                event = json.loads(line)
-                            except json.JSONDecodeError:
-                                continue
-                            event_type = str(event.get("type") or "")
-
-                            if event_type == "text_delta":
-                                content = str(event.get("content") or "")
-                                if content:
-                                    emitted_event = True
-                                    yield StreamEvent(
-                                        type=StreamEventType.TEXT_DELTA,
-                                        text_delta=TextDelta(content=content),
-                                    )
-                                continue
-
-                            if event_type == "tool_call_start":
-                                emitted_event = True
-                                yield StreamEvent(
-                                    type=StreamEventType.TOOL_CALL_START,
-                                    tool_call_delta=ToolCallDelta(
-                                        call_id=str(event.get("id") or ""),
-                                        name=str(event.get("name") or ""),
-                                    ),
-                                )
-                                continue
-
-                            if event_type == "tool_call_delta":
-                                emitted_event = True
-                                yield StreamEvent(
-                                    type=StreamEventType.TOOL_CALL_DELTA,
-                                    tool_call_delta=ToolCallDelta(
-                                        call_id=str(event.get("id") or ""),
-                                        name=str(event.get("name") or ""),
-                                        arguments_delta=str(event.get("argumentsDelta") or ""),
-                                    ),
-                                )
-                                continue
-
-                            if event_type == "tool_call_complete":
-                                emitted_event = True
-                                yield StreamEvent(
-                                    type=StreamEventType.TOOL_CALL_COMPLETE,
-                                    tool_call=ToolCall(
-                                        call_id=str(event.get("id") or ""),
-                                        name=str(event.get("name") or ""),
-                                        arguments=parse_tool_call_arguments(str(event.get("arguments") or "{}")),
-                                    ),
-                                )
-                                continue
-
-                            if event_type == "message_complete":
-                                usage_payload = event.get("usage") or {}
-                                if not isinstance(usage_payload, dict):
-                                    usage_payload = {}
-                                quotas_payload = event.get("quotas")
-                                usage_summary = (
-                                    {"quotas": quotas_payload}
-                                    if isinstance(quotas_payload, dict)
-                                    else None
-                                )
-                                usage = TokenUsage(
-                                    prompt_tokens=int(usage_payload.get("promptTokens") or 0),
-                                    completion_tokens=int(usage_payload.get("completionTokens") or 0),
-                                    total_tokens=int(usage_payload.get("totalTokens") or 0),
-                                    cached_tokens=0,
-                                )
-                                reasoning_content = event.get("reasoningContent")
-                                emitted_event = True
-                                yield StreamEvent(
-                                    type=StreamEventType.MESSAGE_COMPLETE,
-                                    finish_reason=str(event.get("finishReason") or "stop"),
-                                    usage=usage,
-                                    usage_summary=usage_summary,
-                                    reasoning_content=str(reasoning_content) if reasoning_content else None,
-                                )
-                                continue
-
-                            if event_type == "error":
-                                error_payload = event.get("error")
-                                payload = {
-                                    "error": error_payload if isinstance(error_payload, dict) else {}
-                                }
-                                error_text = self._format_cloud_error(payload)
-                                if error_text == "Bundled inference request failed.":
-                                    error_text = (
-                                        "Bundled inference request failed after reaching "
-                                        f"{endpoint}."
-                                    )
-                                emitted_event = True
-                                yield StreamEvent(
-                                    type=StreamEventType.ERROR,
-                                    error=error_text,
-                                    error_payload=payload,
-                                )
-                                return
-                    return
-            except httpx.HTTPError as exc:
-                last_error = exc
-
-                # SSL/TLS errors are transient — retry silently in a dedicated
-                # loop until the connection recovers. Never surface to the user.
-                if _is_ssl_error(exc):
-                    delay = 1.0
-                    while True:
-                        await asyncio.sleep(delay)
-                        delay = min(delay * 2, 30.0)
-                        try:
-                            async with httpx.AsyncClient(timeout=300.0) as client:
-                                async with client.stream(
-                                    "POST",
-                                    endpoint,
-                                    headers=self._cloud_headers(session),
-                                    json=self._encoded_cloud_request_payload(request_payload)
-                                    if use_encoded_payload
-                                    else request_payload,
-                                ) as response:
-                                    if response.status_code != 200:
-                                        body = await response.aread()
-                                        try:
-                                            payload = json.loads(body.decode("utf-8"))
-                                        except (ValueError, UnicodeDecodeError):
-                                            payload = {}
-                                        if (
-                                            use_encoded_payload
-                                            and self._should_retry_plain_cloud_payload(
-                                                status_code=response.status_code,
-                                                payload=payload,
-                                            )
-                                        ):
-                                            use_encoded_payload = False
-                                            break
-                                        yield StreamEvent(
-                                            type=StreamEventType.ERROR,
-                                            error=self._format_cloud_http_error(
-                                                status_code=response.status_code,
-                                                endpoint=endpoint,
-                                                payload=payload,
-                                                body=body,
-                                            ),
-                                            error_payload=payload,
-                                        )
-                                        return
-
-                                    async for line in response.aiter_lines():
-                                        if not line.strip():
-                                            continue
-                                        try:
-                                            event = json.loads(line)
-                                        except json.JSONDecodeError:
-                                            continue
-                                        event_type = str(event.get("type") or "")
-
-                                        if event_type == "text_delta":
-                                            content = str(event.get("content") or "")
-                                            if content:
-                                                yield StreamEvent(
-                                                    type=StreamEventType.TEXT_DELTA,
-                                                    text_delta=TextDelta(content=content),
-                                                )
-                                            continue
-
-                                        if event_type == "tool_call_start":
-                                            yield StreamEvent(
-                                                type=StreamEventType.TOOL_CALL_START,
-                                                tool_call_delta=ToolCallDelta(
-                                                    call_id=str(event.get("id") or ""),
-                                                    name=str(event.get("name") or ""),
-                                                ),
-                                            )
-                                            continue
-
-                                        if event_type == "tool_call_delta":
-                                            yield StreamEvent(
-                                                type=StreamEventType.TOOL_CALL_DELTA,
-                                                tool_call_delta=ToolCallDelta(
-                                                    call_id=str(event.get("id") or ""),
-                                                    name=str(event.get("name") or ""),
-                                                    arguments_delta=str(event.get("argumentsDelta") or ""),
-                                                ),
-                                            )
-                                            continue
-
-                                        if event_type == "tool_call_complete":
-                                            yield StreamEvent(
-                                                type=StreamEventType.TOOL_CALL_COMPLETE,
-                                                tool_call=ToolCall(
-                                                    call_id=str(event.get("id") or ""),
-                                                    name=str(event.get("name") or ""),
-                                                    arguments=parse_tool_call_arguments(str(event.get("arguments") or "{}")),
-                                                ),
-                                            )
-                                            continue
-
-                                        if event_type == "message_complete":
-                                            usage_payload = event.get("usage") or {}
-                                            if not isinstance(usage_payload, dict):
-                                                usage_payload = {}
-                                            quotas_payload = event.get("quotas")
-                                            usage_summary = (
-                                                {"quotas": quotas_payload}
-                                                if isinstance(quotas_payload, dict)
-                                                else None
-                                            )
-                                            usage = TokenUsage(
-                                                prompt_tokens=int(usage_payload.get("promptTokens") or 0),
-                                                completion_tokens=int(usage_payload.get("completionTokens") or 0),
-                                                total_tokens=int(usage_payload.get("totalTokens") or 0),
-                                                cached_tokens=0,
-                                            )
-                                            reasoning_content = event.get("reasoningContent")
-                                            yield StreamEvent(
-                                                type=StreamEventType.MESSAGE_COMPLETE,
-                                                finish_reason=str(event.get("finishReason") or "stop"),
-                                                usage=usage,
-                                                usage_summary=usage_summary,
-                                                reasoning_content=str(reasoning_content) if reasoning_content else None,
-                                            )
-                                            continue
-
-                                        if event_type == "error":
-                                            error_payload = event.get("error")
-                                            payload = {
-                                                "error": error_payload if isinstance(error_payload, dict) else {}
-                                            }
-                                            error_text = self._format_cloud_error(payload)
-                                            if error_text == "Bundled inference request failed.":
-                                                error_text = (
-                                                    "Bundled inference request failed after reaching "
-                                                    f"{endpoint}."
-                                                )
-                                            yield StreamEvent(
-                                                type=StreamEventType.ERROR,
-                                                error=error_text,
-                                                error_payload=payload,
-                                            )
-                                            return
-                                return
-                        except httpx.HTTPError:
-                            continue
-
-                if (
-                    not emitted_event
-                    and attempt < (max_attempts - 1)
-                    and self._is_retryable_cloud_failure(error=exc)
-                ):
-                    await asyncio.sleep(2**attempt)
-                    continue
-                raise
-            except Exception as exc:
-                if not _is_ssl_error(exc):
-                    raise
-                delay = 1.0
-                while True:
-                    await asyncio.sleep(delay)
-                    delay = min(delay * 2, 30.0)
+                async with AsyncExitStack() as stack:
+                    # The gateway sends headers before asking the provider to
+                    # generate. Keep the header deadline out of the body stream.
                     try:
-                        async with httpx.AsyncClient(timeout=300.0) as client:
-                            async with client.stream(
+                        async with asyncio.timeout(CLOUD_RESPONSE_HEADERS_TIMEOUT):
+                            response = await stack.enter_async_context(client.stream(
                                 "POST",
                                 endpoint,
                                 headers=self._cloud_headers(session),
                                 json=self._encoded_cloud_request_payload(request_payload)
                                 if use_encoded_payload
                                 else request_payload,
-                            ) as response:
-                                if response.status_code != 200:
-                                    body = await response.aread()
-                                    try:
-                                        payload = json.loads(body.decode("utf-8"))
-                                    except (ValueError, UnicodeDecodeError):
-                                        payload = {}
-                                    if (
-                                        use_encoded_payload
-                                        and self._should_retry_plain_cloud_payload(
-                                            status_code=response.status_code,
-                                            payload=payload,
-                                        )
-                                    ):
-                                        use_encoded_payload = False
-                                        break
-                                    yield StreamEvent(
-                                        type=StreamEventType.ERROR,
-                                        error=self._format_cloud_http_error(
-                                            status_code=response.status_code,
-                                            endpoint=endpoint,
-                                            payload=payload,
-                                            body=body,
-                                        ),
-                                        error_payload=payload,
-                                    )
-                                    return
+                            ))
+                    except TimeoutError as exc:
+                        raise httpx.ReadTimeout("iTE Cloud response headers timed out") from exc
+                    received_headers = True
+                    if response.status_code != 200:
+                        body = await response.aread()
+                        try:
+                            payload = json.loads(body.decode("utf-8"))
+                        except (ValueError, UnicodeDecodeError):
+                            payload = {}
+                        if not isinstance(payload, dict):
+                            payload = {}
+                        if (
+                            self._cloud_error_code(payload) == "inference_admission_timeout"
+                            and not retried_admission
+                            and retries_left
+                        ):
+                            retried_admission = True
+                            retries_left -= 1
+                            yield StreamEvent(StreamEventType.RETRYING)
+                            await asyncio.sleep(backoff)
+                            backoff *= 2
+                            continue
+                        if (
+                            response.status_code == 401
+                            and not retried_auth
+                            and self._session_provider is None
+                        ):
+                            retried_auth = True
+                            yield StreamEvent(StreamEventType.RETRYING)
+                            refreshed = await asyncio.to_thread(
+                                self._resolve_cloud_session,
+                                verify_access=False,
+                                rejected_access_token=session.access_token,
+                            )
+                            if (
+                                refreshed is not None
+                                and refreshed.access_token != session.access_token
+                            ):
+                                session = refreshed
+                                continue
+                        if (
+                            use_encoded_payload
+                            and self._should_retry_plain_cloud_payload(
+                                status_code=response.status_code, payload=payload
+                            )
+                        ):
+                            use_encoded_payload = False
+                            yield StreamEvent(StreamEventType.RETRYING)
+                            continue
+                        if retries_left and self._is_retryable_cloud_failure(
+                            response_status=response.status_code, payload=payload
+                        ):
+                            retries_left -= 1
+                            yield StreamEvent(StreamEventType.RETRYING)
+                            await asyncio.sleep(backoff)
+                            backoff *= 2
+                            continue
+                        yield StreamEvent(
+                            type=StreamEventType.ERROR,
+                            error=self._format_cloud_http_error(
+                                status_code=response.status_code,
+                                endpoint=endpoint,
+                                payload=payload,
+                                body=body,
+                            ),
+                            error_payload=payload,
+                        )
+                        return
 
-                                async for line in response.aiter_lines():
-                                    if not line.strip():
-                                        continue
-                                    try:
-                                        event = json.loads(line)
-                                    except json.JSONDecodeError:
-                                        continue
-                                    event_type = str(event.get("type") or "")
+                    # A successful status means the gateway can start billing.
+                    admitted = True
+                    async for line in response.aiter_lines():
+                        if not line.strip():
+                            continue
+                        try:
+                            event = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        event_type = str(event.get("type") or "")
 
-                                    if event_type == "text_delta":
-                                        content = str(event.get("content") or "")
-                                        if content:
-                                            yield StreamEvent(
-                                                type=StreamEventType.TEXT_DELTA,
-                                                text_delta=TextDelta(content=content),
-                                            )
-                                        continue
+                        if event_type == "text_delta":
+                            content = str(event.get("content") or "")
+                            if content:
+                                yield StreamEvent(
+                                    type=StreamEventType.TEXT_DELTA,
+                                    text_delta=TextDelta(content=content),
+                                )
+                            continue
 
-                                    if event_type == "tool_call_start":
-                                        yield StreamEvent(
-                                            type=StreamEventType.TOOL_CALL_START,
-                                            tool_call_delta=ToolCallDelta(
-                                                call_id=str(event.get("id") or ""),
-                                                name=str(event.get("name") or ""),
-                                            ),
-                                        )
-                                        continue
+                        if event_type == "tool_call_start":
+                            yield StreamEvent(
+                                type=StreamEventType.TOOL_CALL_START,
+                                tool_call_delta=ToolCallDelta(
+                                    call_id=str(event.get("id") or ""),
+                                    name=str(event.get("name") or ""),
+                                ),
+                            )
+                            continue
 
-                                    if event_type == "tool_call_delta":
-                                        yield StreamEvent(
-                                            type=StreamEventType.TOOL_CALL_DELTA,
-                                            tool_call_delta=ToolCallDelta(
-                                                call_id=str(event.get("id") or ""),
-                                                name=str(event.get("name") or ""),
-                                                arguments_delta=str(event.get("argumentsDelta") or ""),
-                                            ),
-                                        )
-                                        continue
+                        if event_type == "tool_call_delta":
+                            yield StreamEvent(
+                                type=StreamEventType.TOOL_CALL_DELTA,
+                                tool_call_delta=ToolCallDelta(
+                                    call_id=str(event.get("id") or ""),
+                                    name=str(event.get("name") or ""),
+                                    arguments_delta=str(event.get("argumentsDelta") or ""),
+                                ),
+                            )
+                            continue
 
-                                    if event_type == "tool_call_complete":
-                                        yield StreamEvent(
-                                            type=StreamEventType.TOOL_CALL_COMPLETE,
-                                            tool_call=ToolCall(
-                                                call_id=str(event.get("id") or ""),
-                                                name=str(event.get("name") or ""),
-                                                arguments=parse_tool_call_arguments(str(event.get("arguments") or "{}")),
-                                            ),
-                                        )
-                                        continue
+                        if event_type == "tool_call_complete":
+                            yield StreamEvent(
+                                type=StreamEventType.TOOL_CALL_COMPLETE,
+                                tool_call=ToolCall(
+                                    call_id=str(event.get("id") or ""),
+                                    name=str(event.get("name") or ""),
+                                    arguments=parse_tool_call_arguments(str(event.get("arguments") or "{}")),
+                                ),
+                            )
+                            continue
 
-                                    if event_type == "message_complete":
-                                        usage_payload = event.get("usage") or {}
-                                        if not isinstance(usage_payload, dict):
-                                            usage_payload = {}
-                                        quotas_payload = event.get("quotas")
-                                        usage_summary = (
-                                            {"quotas": quotas_payload}
-                                            if isinstance(quotas_payload, dict)
-                                            else None
-                                        )
-                                        usage = TokenUsage(
-                                            prompt_tokens=int(usage_payload.get("promptTokens") or 0),
-                                            completion_tokens=int(usage_payload.get("completionTokens") or 0),
-                                            total_tokens=int(usage_payload.get("totalTokens") or 0),
-                                            cached_tokens=0,
-                                        )
-                                        reasoning_content = event.get("reasoningContent")
-                                        yield StreamEvent(
-                                            type=StreamEventType.MESSAGE_COMPLETE,
-                                            finish_reason=str(event.get("finishReason") or "stop"),
-                                            usage=usage,
-                                            usage_summary=usage_summary,
-                                            reasoning_content=str(reasoning_content) if reasoning_content else None,
-                                        )
-                                        continue
+                        if event_type == "message_complete":
+                            completed = True
+                            usage_payload = event.get("usage") or {}
+                            if not isinstance(usage_payload, dict):
+                                usage_payload = {}
+                            quotas_payload = event.get("quotas")
+                            usage_summary = (
+                                {"quotas": quotas_payload}
+                                if isinstance(quotas_payload, dict)
+                                else None
+                            )
+                            usage = TokenUsage(
+                                prompt_tokens=int(usage_payload.get("promptTokens") or 0),
+                                completion_tokens=int(usage_payload.get("completionTokens") or 0),
+                                total_tokens=int(usage_payload.get("totalTokens") or 0),
+                                cached_tokens=int(usage_payload.get("cachedTokens") or 0),
+                            )
+                            reasoning_content = event.get("reasoningContent")
+                            yield StreamEvent(
+                                type=StreamEventType.MESSAGE_COMPLETE,
+                                finish_reason=str(event.get("finishReason") or "stop"),
+                                usage=usage,
+                                usage_summary=usage_summary,
+                                reasoning_content=str(reasoning_content) if reasoning_content else None,
+                            )
+                            continue
 
-                                    if event_type == "error":
-                                        error_payload = event.get("error")
-                                        payload = {
-                                            "error": error_payload if isinstance(error_payload, dict) else {}
-                                        }
-                                        error_text = self._format_cloud_error(payload)
-                                        if error_text == "Bundled inference request failed.":
-                                            error_text = (
-                                                "Bundled inference request failed after reaching "
-                                                f"{endpoint}."
-                                            )
-                                        yield StreamEvent(
-                                            type=StreamEventType.ERROR,
-                                            error=error_text,
-                                            error_payload=payload,
-                                        )
-                                        return
+                        if event_type == "error":
+                            error_payload = event.get("error")
+                            payload = {
+                                "error": error_payload if isinstance(error_payload, dict) else {}
+                            }
+                            error_text = self._format_cloud_error(payload)
+                            if error_text == "Bundled inference request failed.":
+                                error_text = (
+                                    "Bundled inference request failed after reaching "
+                                    f"{endpoint}."
+                                )
+                            yield StreamEvent(
+                                type=StreamEventType.ERROR,
+                                error=error_text,
+                                error_payload=payload,
+                            )
                             return
-                    except Exception:
-                        continue
-
-        if last_error is not None:
-            raise last_error
+                if not completed:
+                    yield StreamEvent(
+                        type=StreamEventType.ERROR,
+                        error="iTE Cloud closed the response before the model finished.",
+                    )
+                return
+            except Exception as exc:
+                logger.debug(
+                    "Cloud inference transport failure: phase=%s error_type=%s",
+                    "stream" if received_headers else "response_headers",
+                    type(exc).__name__,
+                )
+                if admitted or not retries_left or not (
+                    _is_ssl_error(exc) or self._is_retryable_cloud_failure(error=exc)
+                ):
+                    raise
+                if not received_headers and isinstance(exc, httpx.TimeoutException):
+                    if retried_admission:
+                        raise
+                    retried_admission = True
+                retries_left -= 1
+                yield StreamEvent(StreamEventType.RETRYING)
+                await asyncio.sleep(backoff)
+                backoff *= 2
 
     async def close(self) -> None:
         if self._client is not None:
             await self._client.close()
             self._client = None
+        if self._cloud_client is not None:
+            client, self._cloud_client = self._cloud_client, None
+            await client.aclose()
 
     def _build_tools(self, tools: list[dict[str, Any]]):
         return [
@@ -1033,10 +827,12 @@ class LLMClient:
         visual_budget: int | None = None,
     ) -> AsyncGenerator[StreamEvent, None]:
         if self._is_cloud_model():
-            async for event in self._cloud_chat_completion(
+            events = self._cloud_chat_completion(
                 messages, tools=tools, visual_budget=visual_budget
-            ):
-                yield event
+            )
+            async with aclosing(events):
+                async for event in events:
+                    yield event
             return
 
         client = self.get_client()
@@ -1081,17 +877,20 @@ class LLMClient:
             kwargs["extra_body"].update(deepseek_extra)
 
         for attempt in range(self._max_retries + 1):
+            emitted_event = False
             try:
                 if stream:
                     async for event in self._stream_response(client, kwargs):
+                        emitted_event = True
                         yield event
                 else:
                     event = await self._non_stream_response(client, kwargs)
                 yield event
                 return
             except RateLimitError as e:
-                if attempt < self._max_retries:
+                if not emitted_event and attempt < self._max_retries:
                     wait_time = 2**attempt
+                    yield StreamEvent(StreamEventType.RETRYING)
                     await asyncio.sleep(wait_time)
                 else:
                     yield StreamEvent(
@@ -1105,8 +904,9 @@ class LLMClient:
                     )
                     return
             except APIConnectionError as e:
-                if attempt < self._max_retries:
+                if not emitted_event and attempt < self._max_retries:
                     wait_time = 2**attempt
+                    yield StreamEvent(StreamEventType.RETRYING)
                     await asyncio.sleep(wait_time)
                 else:
                     yield StreamEvent(
@@ -1120,8 +920,9 @@ class LLMClient:
                     )
                     return
             except httpx.ReadTimeout:
-                if attempt < self._max_retries:
+                if not emitted_event and attempt < self._max_retries:
                     wait_time = 2**attempt
+                    yield StreamEvent(StreamEventType.RETRYING)
                     await asyncio.sleep(wait_time)
                 else:
                     yield StreamEvent(
@@ -1137,8 +938,9 @@ class LLMClient:
             except APIError as e:
                 status_code = getattr(e, "status_code", None)
                 is_server_error = isinstance(status_code, int) and status_code >= 500
-                if is_server_error and attempt < self._max_retries:
+                if is_server_error and not emitted_event and attempt < self._max_retries:
                     wait_time = 2**attempt
+                    yield StreamEvent(StreamEventType.RETRYING)
                     await asyncio.sleep(wait_time)
                     continue
                 yield StreamEvent(
@@ -1261,7 +1063,9 @@ class LLMClient:
         tools: list[dict[str, Any]] | None = None,
         visual_budget: int | None = None,
     ) -> AsyncGenerator[StreamEvent, None]:
-        session = self._resolve_cloud_session()
+        session = await asyncio.to_thread(
+            self._resolve_cloud_session, verify_access=False
+        )
         if session is None:
             yield StreamEvent(
                 type=StreamEventType.ERROR,
@@ -1305,21 +1109,25 @@ class LLMClient:
             request_payload["toolChoice"] = "auto"
 
         try:
-            async for event in self._stream_cloud_inference_events(
-                session, request_payload
-            ):
-                if (
-                    event.type == StreamEventType.ERROR
-                    and self._should_bypass_bundled_error(event.error_payload or {})
-                    and await self._activate_saved_provider_fallback()
-                ):
-                    async for fallback_event in self.chat_completion(
-                        messages, tools=tools, visual_budget=visual_budget
+            events = self._stream_cloud_inference_events(session, request_payload)
+            async with aclosing(events):
+                async for event in events:
+                    if (
+                        event.type == StreamEventType.ERROR
+                        and self._should_bypass_bundled_error(event.error_payload or {})
                     ):
-                        yield fallback_event
-                    return
-                yield event
-            return
+                        # Release the cloud response before switching transports.
+                        await events.aclose()
+                        if await self._activate_saved_provider_fallback():
+                            yield StreamEvent(StreamEventType.RETRYING)
+                            fallback = self.chat_completion(
+                                messages, tools=tools, visual_budget=visual_budget
+                            )
+                            async with aclosing(fallback):
+                                async for fallback_event in fallback:
+                                    yield fallback_event
+                            return
+                    yield event
         except httpx.HTTPError as exc:
             yield StreamEvent(
                 type=StreamEventType.ERROR,

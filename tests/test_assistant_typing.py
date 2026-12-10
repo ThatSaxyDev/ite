@@ -2,11 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import AsyncMock, patch
 
 from textual.app import App, ComposeResult
 from textual.containers import VerticalScroll
+from textual.widgets import Static
 
+from ite.agent.agent import Agent
+from ite.client.response import StreamEvent, StreamEventType, TextDelta
+from ite.config.config import Config, ModelConfig
 from ite.ui.reup._streaming import StreamingMixin
+from ite.ui.reup.app import ReupApp
 from ite.ui.reup.assistant_typing import AssistantTypingBuffer
 from ite.ui.reup.markdown_widget import CopyableMarkdown
 
@@ -77,79 +85,135 @@ class TypingTestApp(StreamingMixin, App):
         pass
 
 
-class MountedTypingTests(unittest.IsolatedAsyncioTestCase):
-    async def test_interrupt_flushes_received_text_and_next_segment_is_independent(
-        self,
-    ):
+class MountedStreamingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_interrupt_flushes_received_text_and_next_segment_is_independent(self):
         app = TypingTestApp()
         async with app.run_test() as pilot:
             received = "Interrupted response " * 100
             await app.stream_assistant_delta(received)
             first = app._streaming_widget.query_one(CopyableMarkdown)
-            clock = first._typing
             await app.finalize_streaming_message(animate=False)
             assert first.source == received
-            assert clock._task.done()
             await app.stream_assistant_delta("Next segment.")
             await app.finalize_streaming_message()
             await pilot.pause()
             assert first.source == received
             assert len(app.query(".assistant")) == 2
 
-    async def test_removing_widget_during_completion_does_not_cancel_the_turn(self):
-        app = TypingTestApp()
-        async with app.run_test() as pilot:
-            await app.stream_assistant_delta("An outgoing thread's reply " * 20)
-            container = app._streaming_widget
-            widget = container.query_one(CopyableMarkdown)
-            clock = widget._typing
-            complete = asyncio.create_task(app.finalize_streaming_message())
-            await until(lambda: clock._finished)
-            await container.remove()
-            await complete
-            await pilot.pause()
-            assert clock._task.done()
-            assert not complete.cancelled()
-
-    async def test_mounted_chat_burst_is_revealed_over_time_and_final_markdown_is_exact(
-        self,
-    ):
+    async def test_long_burst_finishes_without_waiting_for_typing_animation(self):
         app = TypingTestApp()
         async with app.run_test() as pilot:
             text = (
-                "A smooth reply with **emphasis** and `identifiers`.\n"
+                "A reply with **emphasis** and `identifiers`.\n"
                 "\n```python\nvalue = 1\nprint(value)\n```\n"
             )
             await app.stream_assistant_delta(text)
             widget = app._streaming_widget.query_one(CopyableMarkdown)
-            await until(lambda: bool(widget.source))
-            assert len(widget.source) < len(text)
             await until(lambda: widget.source == text)
-            assert widget._typing is not None
-            assert not widget._typing._task.done()
-            await app.stream_assistant_delta("\nSecond burst after a pause.")
-            await app.finalize_streaming_message(text + "\nSecond burst after a pause.")
+            next_burst = "\nSecond burst after a pause. " * 400
+            await app.stream_assistant_delta(next_burst)
+            async with asyncio.timeout(0.75):
+                await app.finalize_streaming_message(text + next_burst)
             await pilot.pause()
-            assert widget.source == text + "\nSecond burst after a pause."
+            assert widget.source == text + next_burst
             assert widget._typing is None
             assert app._streaming_widget is None
             assert len(app.query(".assistant")) == 1
 
-    async def test_final_correction_discards_old_queue_and_unmount_stops_display_clock(
-        self,
-    ):
+    async def test_final_correction_and_unmount_stop_the_markdown_stream(self):
         app = TypingTestApp()
         async with app.run_test() as pilot:
             await app.stream_assistant_delta("Old answer " * 100)
             widget = app._streaming_widget.query_one(CopyableMarkdown)
-            clock = widget._typing
             await app.finalize_streaming_message("Corrected answer.")
             await pilot.pause()
             assert widget.source == "Corrected answer."
-            assert clock._task.done()
+            assert widget._stream is None
             await app.stream_assistant_delta("Another answer " * 100)
             widget = app._streaming_widget.query_one(CopyableMarkdown)
-            clock = widget._typing
             await widget.remove()
             await pilot.pause()
-            assert clock._task.done()
+            assert widget._stream is None
+
+    async def test_mounted_turn_uses_normal_progress_label_and_shows_final_timing(self):
+        with TemporaryDirectory() as directory:
+            config = Config(
+                cwd=Path(directory),
+                cloud_auth_enabled=False,
+                model=ModelConfig(name="test-model", source_kind="custom"),
+            )
+            async with Agent(config) as agent:
+                app = ReupApp(config)
+                app.agent = agent
+                retry = asyncio.Event()
+                release = asyncio.Event()
+
+                async def completion(messages, **kwargs):
+                    await retry.wait()
+                    yield StreamEvent(StreamEventType.RETRYING)
+                    await release.wait()
+                    yield StreamEvent(StreamEventType.TEXT_DELTA, text_delta=TextDelta("GPUI client found."))
+                    yield StreamEvent(StreamEventType.MESSAGE_COMPLETE, finish_reason="stop")
+
+                agent.session.client.chat_completion = completion
+                with (
+                    patch.object(app, "_bootstrap_after_mount", new_callable=AsyncMock),
+                    patch.object(app, "auto_save", new_callable=AsyncMock),
+                    patch.object(app, "_queue_session_tabs_refresh"),
+                    patch.object(app, "_progress_state_label", return_value="thinking"),
+                ):
+                    async with app.run_test() as pilot:
+                        turn = asyncio.create_task(app.run_agent_message("Where is my GPUI client?"))
+                        try:
+                            await until(
+                                lambda: app._run_state().timing is not None
+                                and app._run_state().timing.model_rounds > 0
+                            )
+                            await until(lambda: bool(app.query(".activity-indicator")))
+                            await pilot.pause()
+                            indicator = app.query_one(".activity-indicator", Static)
+                            self.assertIn("Thinking", indicator.render().plain)
+                            retry.set()
+
+                            await until(lambda: "Retrying model" in app._top_state_text)
+                            await until(lambda: bool(app.query(".activity-indicator")))
+                            await pilot.pause()
+                            indicator = app.query_one(".activity-indicator", Static)
+                            self.assertIn("Retrying Model", indicator.render().plain)
+                        finally:
+                            retry.set()
+                            release.set()
+                            await turn
+                        footer = app.query_one(".turn-timing", Static).render().plain
+                        self.assertRegex(footer, r"^(?:\d+ ms|\d+\.\d s|\d+m \d{2}s)$")
+
+    async def test_older_activity_update_keeps_indicator_used_by_newer_update(self):
+        directory = self.enterContext(TemporaryDirectory())
+        config = Config(cwd=Path(directory), cloud_auth_enabled=False)
+        app = ReupApp(config)
+        with patch.object(app, "_bootstrap_after_mount", new_callable=AsyncMock):
+            async with app.run_test():
+                conversation = app.query_one("#conversation", VerticalScroll)
+                mount = conversation.mount
+                indicator_mounted = asyncio.Event()
+                finish_mount = asyncio.Event()
+
+                async def pause_mount(*widgets):
+                    await mount(*widgets)
+                    indicator_mounted.set()
+                    await finish_mount.wait()
+
+                with patch.object(conversation, "mount", side_effect=pause_mount):
+                    old = asyncio.create_task(
+                        app._show_activity_indicator("Thinking", app._activity_version)
+                    )
+                    try:
+                        async with asyncio.timeout(3):
+                            await indicator_mounted.wait()
+                        app._activity_version += 1
+                        await app._show_activity_indicator("Cogitating", app._activity_version)
+                    finally:
+                        finish_mount.set()
+                        await old
+                indicator = app.query_one(".activity-indicator", Static)
+                self.assertIn("Cogitating", indicator.render().plain)

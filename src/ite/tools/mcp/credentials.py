@@ -44,14 +44,24 @@ class CredentialStore:
                 keyring.delete_password(self.service, kind)
 
 
+def _redact_values(text: str, values: list[str | None]) -> str:
+    for value in sorted((v for v in values if v and len(v) >= 4), key=len, reverse=True):
+        if value not in {"oauth", "client_credentials"}:
+            text = text.replace(value, "[redacted]")
+    return text
+
+
+def redact_client_credentials(text: str, config: MCPServerConfig) -> str:
+    return _redact_values(
+        text, [config.client_credentials_client_id, config.client_credentials_client_secret]
+    )
+
+
 def redact_connection_text(text: str, config: MCPServerConfig | None = None) -> str:
     """Remove known credential values and common authorization fields."""
     if config:
-        values = [config.client_credentials_client_secret, config.auth,
-                  *config.env.values(), *config.headers.values()]
-        for value in sorted((v for v in values if v and len(v) >= 4), key=len, reverse=True):
-            if value not in {"oauth", "client_credentials"}:
-                text = text.replace(value, "[redacted]")
+        text = redact_client_credentials(text, config)
+        text = _redact_values(text, [config.auth, *config.env.values(), *config.headers.values()])
     text = re.sub(r"(?i)(bearer\s+)[^\s,;\"']+", r"\1[redacted]", text)
     text = re.sub(r"(?i)((?:access_token|refresh_token|client_secret|api_key|code)=)[^&\s]+", r"\1[redacted]", text)
     return text

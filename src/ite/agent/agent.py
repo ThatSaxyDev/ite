@@ -7,7 +7,9 @@ import logging
 import mimetypes
 import re
 import sys
+import time
 import uuid
+from contextlib import aclosing
 from pathlib import Path
 from typing import Any, AsyncGenerator, Awaitable, Callable, cast
 
@@ -25,7 +27,7 @@ from ite.memory import (
     parse_explicit_memory_instructions,
     resolve_response_intent,
 )
-from ite.prompts.system import create_loop_breaker_prompt
+from ite.prompts.system import create_loop_breaker_prompt, find_intro_readme, get_workspace_entry_points
 from ite.tools.base import ToolConfirmation, ToolKind, ToolResult
 from ite.utils.paths import resolve_path
 from ite.utils.errors import is_context_overflow_error
@@ -294,9 +296,10 @@ class Agent:
             if not session.learning.objective:
                 session.learning.objective = message[:500]
         try:
-            async for event in self._run_stream(message, user_model_content):
-                self._notify_event_observers(event)
-                yield event
+            async with aclosing(self._run_stream(message, user_model_content)) as events:
+                async for event in events:
+                    self._notify_event_observers(event)
+                    yield event
         finally:
             session.turn_active = False
             if session.learning.enabled:
@@ -383,17 +386,35 @@ class Agent:
         final_response: str | None = None
 
         try:
-            async for event in self._agentic_loop(
+            workspace_intro = False
+            if (
+                not session.plan_mode_enabled
+                and not session.learning.enabled
+                and session.goal_state is None
+                and not session.active_skill_refs
+                and user_model_content is None
+                and any(tool.name == "read_file" for tool in session.tool_registry.get_tools())
+            ):
+                readme = find_intro_readme(self.config.cwd, message)
+                if readme:
+                    async for event in self._read_intro_document(session, readme):
+                        if event.type == AgentEventType.TOOL_CALL_COMPLETE:
+                            workspace_intro = bool(event.data.get("success"))
+                        yield event
+            events = self._agentic_loop(
                 session,
                 latest_user_text=message,
                 latest_user_model_content=user_model_content,
-            ):
-                yield event
+                workspace_intro=workspace_intro,
+            )
+            async with aclosing(events):
+                async for event in events:
+                    yield event
 
-                if event.type == AgentEventType.TEXT_COMPLETE and bool(
-                    event.data.get("final", True)
-                ):
-                    final_response = event.data.get("content")
+                    if event.type == AgentEventType.TEXT_COMPLETE and bool(
+                        event.data.get("final", True)
+                    ):
+                        final_response = event.data.get("content")
         except Exception as e:
             await session.hook_system.trigger_on_error(e)
             raise
@@ -406,6 +427,39 @@ class Agent:
         )
 
         yield AgentEvent.agent_end(final_response)
+
+    async def _read_intro_document(
+        self, session: Session, path: str
+    ) -> AsyncGenerator[AgentEvent, None]:
+        """Read the matched component's README through the ordinary tool policy."""
+        call_id = f"workspace_readme_{uuid.uuid4().hex[:8]}"
+        arguments = {"path": path, "limit": 160}
+        yield AgentEvent.tool_call_start(call_id, "read_file", arguments)
+        started_at = time.monotonic()
+        result = await session.tool_registry.invoke(
+            "read_file",
+            arguments,
+            self.config.cwd,
+            session.hook_system,
+            session.approval_manager,
+            tool_call_id=call_id,
+            session_id=session.session_id,
+        )
+        event = AgentEvent.tool_call_complete(
+            call_id, "read_file", result, elapsed_seconds=time.monotonic() - started_at
+        )
+        session.context_manager.add_assistant_message(
+            "",
+            [{
+                "id": call_id,
+                "type": "function",
+                "function": {"name": "read_file", "arguments": json.dumps(arguments)},
+            }],
+        )
+        session.context_manager.add_tool_result(
+            call_id, result.to_model_output(), tool_ui=dict(event.data)
+        )
+        yield event
 
     def _apply_response_controls(
         self, session: Session, user_message: str, response_text: str
@@ -1534,6 +1588,7 @@ class Agent:
         *,
         latest_user_text: str,
         latest_user_model_content: str | list[dict] | None = None,
+        workspace_intro: bool = False,
     ) -> AsyncGenerator[AgentEvent, None]:
         max_turns = self.config.max_turns
         # Bounded workers (subagents) keep a hard turn ceiling and their own
@@ -1558,8 +1613,12 @@ class Agent:
             ToolResult,
         ] = {}
         repeated_discovery_stalls = 0
+        consecutive_discovery_batches = 0
         turn_num = 0
         current_visual_budget: int | None = None
+        workspace_entry_points = (
+            "" if session.learning.enabled else get_workspace_entry_points(self.config.cwd)
+        )
 
         while (
             soft_turn_limit
@@ -1613,7 +1672,9 @@ class Agent:
             if soft_turn_limit and turn_num >= max_turns:
                 turn_num = 0
 
-            tool_schemas = session.tool_registry.get_schemas()
+            intro_request = workspace_intro and not post_compaction_recovery_active
+            workspace_intro = False
+            tool_schemas = [] if intro_request else session.tool_registry.get_schemas()
 
             tool_calls: list[ToolCall] = []
             usage: TokenUsage | None = None
@@ -1622,8 +1683,31 @@ class Agent:
             reasoning_content: str | None = None
 
             outbound_messages = session.context_manager.get_prompt_messages(
-                latest_user_text
+                latest_user_text, workspace_intro=intro_request
             )
+            if workspace_entry_points and not intro_request:
+                if outbound_messages and outbound_messages[0].get("role") == "system":
+                    system = outbound_messages[0]
+                    outbound_messages[0] = {
+                        **system,
+                        "content": f'{system["content"]}\n\n{workspace_entry_points}',
+                    }
+                else:
+                    outbound_messages.insert(
+                        0, {"role": "system", "content": workspace_entry_points}
+                    )
+            if consecutive_discovery_batches >= 2 and not (
+                session.plan_mode_enabled or session.learning.enabled
+            ):
+                outbound_messages.append({
+                    "role": "system",
+                    "content": (
+                        "Two or more local inspection batches have run. Return to the latest "
+                        "user request. Answer from the evidence already gathered if it is "
+                        "sufficient. Continue inspecting only to resolve a specific gap in "
+                        "that request, and batch independent checks."
+                    ),
+                })
             if session.learning.enabled and learning_feedback:
                 outbound_messages.append({"role": "system", "content": learning_feedback})
             if post_compaction_continue_prompt_needed:
@@ -1649,41 +1733,59 @@ class Agent:
             if current_visual_budget is not None:
                 chat_completion_kwargs["visual_budget"] = current_visual_budget
 
-            async for event in session.client.chat_completion(
+            yield AgentEvent(AgentEventType.MODEL_REQUEST_START)
+            model_wait = 0.0
+            stream = session.client.chat_completion(
                 outbound_messages,
                 **chat_completion_kwargs,
-            ):
-                if event.type == StreamEventType.TEXT_DELTA:
-                    if event.text_delta:
-                        content = event.text_delta.content
-                        visible_content, raw_tool_markup_buffer, inside_raw_tool_markup = (
-                            self._consume_raw_tool_call_markup(
-                                raw_tool_markup_buffer + content,
-                                inside_markup=inside_raw_tool_markup,
+            )
+            async with aclosing(stream):
+                while True:
+                    wait_started = time.monotonic()
+                    try:
+                        event = await anext(stream)
+                    except StopAsyncIteration:
+                        break
+                    finally:
+                        model_wait += time.monotonic() - wait_started
+                    if event.type == StreamEventType.TEXT_DELTA:
+                        if event.text_delta:
+                            content = event.text_delta.content
+                            visible_content, raw_tool_markup_buffer, inside_raw_tool_markup = (
+                                self._consume_raw_tool_call_markup(
+                                    raw_tool_markup_buffer + content,
+                                    inside_markup=inside_raw_tool_markup,
+                                )
                             )
-                        )
-                        response_text += visible_content
-                        # In plan mode (pre-execution), suppress live text streaming.
-                        # This prevents partial/final plan text from rendering before
-                        # question flow is complete.
-                        if visible_content and not session.learning.enabled and not (
-                            session.plan_mode_enabled
-                            and session.plan_phase != "executing"
-                        ):
-                            streamed_visible_text = True
-                            yield AgentEvent.text_delta(visible_content)
-                elif event.type == StreamEventType.TOOL_CALL_COMPLETE:
-                    if event.tool_call:
-                        tool_calls.append(event.tool_call)
-                elif event.type == StreamEventType.ERROR:
-                    stream_error = event.error or "Unknown error occurred"
-                    break
-                elif event.type == StreamEventType.MESSAGE_COMPLETE:
-                    usage = event.usage
-                    finish_reason = event.finish_reason
-                    reasoning_content = event.reasoning_content
-                    if event.usage_summary:
-                        yield AgentEvent.usage_update(event.usage_summary)
+                            response_text += visible_content
+                            # In plan mode (pre-execution), suppress live text streaming.
+                            # This prevents partial/final plan text from rendering before
+                            # question flow is complete.
+                            if visible_content and not session.learning.enabled and not (
+                                session.plan_mode_enabled
+                                and session.plan_phase != "executing"
+                            ):
+                                streamed_visible_text = True
+                                yield AgentEvent.text_delta(visible_content)
+                    elif event.type == StreamEventType.TOOL_CALL_COMPLETE:
+                        if event.tool_call:
+                            tool_calls.append(event.tool_call)
+                    elif event.type == StreamEventType.ERROR:
+                        stream_error = event.error or "Unknown error occurred"
+                        break
+                    elif event.type == StreamEventType.MESSAGE_COMPLETE:
+                        usage = event.usage
+                        finish_reason = event.finish_reason
+                        reasoning_content = event.reasoning_content
+                        if event.usage_summary:
+                            yield AgentEvent.usage_update(event.usage_summary)
+                    elif event.type == StreamEventType.RETRYING:
+                        yield AgentEvent(AgentEventType.MODEL_RETRY)
+
+            yield AgentEvent(
+                AgentEventType.MODEL_REQUEST_END,
+                {"elapsed_seconds": model_wait},
+            )
 
             visible_tail, raw_tool_markup_buffer, inside_raw_tool_markup = (
                 self._consume_raw_tool_call_markup(
@@ -1832,6 +1934,17 @@ class Agent:
                     "Do not stop with a status update only. Perform the next required tool call or file edit now."
                 )
                 continue
+
+            for call in tool_calls:
+                redirect = session.tool_registry.resolve_structured_read(
+                    call.name,
+                    cast(dict[str, Any], call.arguments),
+                    plan_mode_enabled=session.plan_mode_enabled,
+                    plan_phase=session.plan_phase,
+                )
+                if redirect is not None:
+                    call.name, arguments = redirect
+                    call.arguments = cast(Any, arguments)
 
             session.context_manager.add_assistant_message(
                 controlled_response_text,
@@ -2179,65 +2292,52 @@ class Agent:
                 if asyncio.current_task() and asyncio.current_task().cancelling():
                     raise asyncio.CancelledError
 
-                progress_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+                progress_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
 
                 async def on_tool_progress(update: dict[str, Any]) -> None:
                     await progress_queue.put(update)
 
-                invoke_task = asyncio.create_task(
-                    session.tool_registry.invoke(
-                        tool_call.name,
-                        effective_args,
-                        self.config.cwd,
-                        session.hook_system,
-                        session.approval_manager,
-                        tool_call_id=tool_call.call_id,
-                        session_id=session.session_id,
-                        plan_mode_enabled=session.plan_mode_enabled,
-                        plan_phase=session.plan_phase,
-                        todo_execution_handoff_active=session.todo_execution_handoff_active,
-                        set_plan_phase=session.set_plan_phase,
-                        plan_question_callback=self.plan_question_callback,
-                        progress_callback=on_tool_progress,
-                    )
-                )
-
-                while True:
+                async def invoke_tool() -> tuple[ToolResult, float]:
+                    started_at = time.monotonic()
                     try:
-                        update = await asyncio.wait_for(
-                            progress_queue.get(), timeout=0.05
+                        result = await session.tool_registry.invoke(
+                            tool_call.name,
+                            effective_args,
+                            self.config.cwd,
+                            session.hook_system,
+                            session.approval_manager,
+                            tool_call_id=tool_call.call_id,
+                            session_id=session.session_id,
+                            plan_mode_enabled=session.plan_mode_enabled,
+                            plan_phase=session.plan_phase,
+                            todo_execution_handoff_active=session.todo_execution_handoff_active,
+                            set_plan_phase=session.set_plan_phase,
+                            plan_question_callback=self.plan_question_callback,
+                            progress_callback=on_tool_progress,
                         )
-                    except asyncio.TimeoutError:
-                        if invoke_task.done():
-                            break
-                        continue
-                    yield AgentEvent.tool_call_progress(
-                        tool_call.call_id,
-                        tool_call.name,
-                        output=str(update.get("output") or ""),
-                        metadata=update.get("metadata")
-                        if isinstance(update.get("metadata"), dict)
-                        else {},
-                        success=bool(update.get("success", True)),
-                        error=str(update.get("error") or "") or None,
-                        exit_code=update.get("exit_code"),
-                    )
+                        return result, time.monotonic() - started_at
+                    finally:
+                        progress_queue.put_nowait(None)
 
-                while not progress_queue.empty():
-                    update = progress_queue.get_nowait()
-                    yield AgentEvent.tool_call_progress(
-                        tool_call.call_id,
-                        tool_call.name,
-                        output=str(update.get("output") or ""),
-                        metadata=update.get("metadata")
-                        if isinstance(update.get("metadata"), dict)
-                        else {},
-                        success=bool(update.get("success", True)),
-                        error=str(update.get("error") or "") or None,
-                        exit_code=update.get("exit_code"),
-                    )
-
-                result = await invoke_task
+                invoke_task = asyncio.create_task(invoke_tool())
+                try:
+                    while (update := await progress_queue.get()) is not None:
+                        yield AgentEvent.tool_call_progress(
+                            tool_call.call_id,
+                            tool_call.name,
+                            output=str(update.get("output") or ""),
+                            metadata=update.get("metadata")
+                            if isinstance(update.get("metadata"), dict)
+                            else {},
+                            success=bool(update.get("success", True)),
+                            error=str(update.get("error") or "") or None,
+                            exit_code=update.get("exit_code"),
+                        )
+                    result, tool_elapsed = await invoke_task
+                finally:
+                    if not invoke_task.done():
+                        invoke_task.cancel()
+                    await asyncio.gather(invoke_task, return_exceptions=True)
                 if tool_call.name == "todos" and effective_args.get("_suppress_ui"):
                     result.metadata = result.metadata or {}
                     result.metadata["suppressed"] = True
@@ -2317,6 +2417,7 @@ class Agent:
                     tool_call.call_id,
                     tool_call.name,
                     result,
+                    elapsed_seconds=tool_elapsed,
                 )
 
                 tool_call_results.append(
@@ -2331,6 +2432,15 @@ class Agent:
                         result,
                     )
                 )
+            if tool_calls and all(
+                call.name in self.DUPLICATE_DISCOVERY_TOOL_NAMES
+                or call.name in {"read_toml", "read_json", "read_yaml"}
+                for call in tool_calls
+            ):
+                consecutive_discovery_batches += 1
+            else:
+                consecutive_discovery_batches = 0
+
             for tool_name, tool_result, result in tool_call_results:
                 session.context_manager.add_tool_result(
                     tool_result.tool_call_id,

@@ -7,11 +7,27 @@ from typing import Any
 from textual.widget import Widget
 
 
+def format_turn_duration(seconds: float) -> str:
+    if seconds < 1:
+        return f"{seconds * 1000:.0f} ms"
+    if seconds < 60:
+        return f"{seconds:.1f} s"
+    minutes, remainder = divmod(round(seconds), 60)
+    return f"{minutes}m {remainder:02d}s"
+
+
+@dataclass
+class TurnTiming:
+    started_at: float
+    model_rounds: int = 0
+
+
 @dataclass
 class SessionRunState:
     active_turn_task: asyncio.Task | None = None
     active_turn_id: int = 0
     is_turn_running: bool = False
+    timing: TurnTiming | None = None
     turn_had_error: bool = False
     turn_made_progress: bool = False
     goal_pause_requested: bool = False

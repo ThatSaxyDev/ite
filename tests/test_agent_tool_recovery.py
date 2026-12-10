@@ -613,6 +613,116 @@ class AgentEmptyReplyRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.agent.__aenter__()
         self.addAsyncCleanup(self.agent.__aexit__, None, None, None)
 
+    async def test_gpui_status_starts_with_workspace_entry_points(self) -> None:
+        desktop = self.config.cwd / "ite-desktop"
+        desktop.mkdir()
+        (desktop / "README.md").write_text("Native client built with GPUI.", encoding="utf-8")
+        (desktop / "Cargo.toml").touch()
+        requests = []
+
+        async def model(messages, **kwargs):
+            requests.append(messages)
+            if len(requests) == 1:
+                self.assertIn("ite-desktop/README.md", messages[0]["content"])
+                yield StreamEvent(StreamEventType.RETRYING)
+                yield StreamEvent(
+                    StreamEventType.TOOL_CALL_COMPLETE,
+                    tool_call=ToolCall(
+                        "read-desktop", "read_file", {"path": "ite-desktop/README.md"}
+                    ),
+                )
+            elif len(requests) == 2:
+                self.assertTrue(any(
+                    message["role"] == "tool" and "Native client built with GPUI" in message["content"]
+                    for message in messages
+                ))
+                yield StreamEvent(
+                    StreamEventType.TOOL_CALL_COMPLETE,
+                    tool_call=ToolCall("check-desktop", "list_dir", {"path": "ite-desktop"}),
+                )
+            else:
+                self.assertTrue(any(
+                    message["role"] == "system"
+                    and "Return to the latest user request" in message["content"]
+                    for message in messages
+                ))
+                yield StreamEvent(
+                    StreamEventType.TEXT_DELTA,
+                    text_delta=TextDelta("The GPUI desktop client is in ite-desktop/."),
+                )
+            yield StreamEvent(StreamEventType.MESSAGE_COMPLETE, finish_reason="stop")
+
+        self.agent.session.client.chat_completion = model
+        events = [
+            event async for event in self.agent.run(
+                "Inspect the GPUI desktop client and tell me what you find."
+            )
+        ]
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(sum(event.type == AgentEventType.MODEL_REQUEST_END for event in events), 3)
+        self.assertEqual(sum(event.type == AgentEventType.MODEL_RETRY for event in events), 1)
+        completed = next(event for event in events if event.type == AgentEventType.TOOL_CALL_COMPLETE)
+        self.assertGreaterEqual(completed.data["elapsed_seconds"], 0)
+        self.assertIn("GPUI desktop client", events[-1].data["response"])
+
+    async def test_workspace_intro_reads_one_matching_readme_before_model_request(self) -> None:
+        desktop = self.config.cwd / "ite-desktop"
+        desktop.mkdir()
+        (desktop / "README.md").write_text("Native client built with GPUI.", encoding="utf-8")
+        other = self.config.cwd / "ite-cloud"
+        other.mkdir()
+        (other / "README.md").write_text("Unrelated cloud documentation.", encoding="utf-8")
+        calls = 0
+
+        async def model(messages, *, tools, **kwargs):
+            nonlocal calls
+            calls += 1
+            self.assertIsNone(tools)
+            self.assertTrue(any(m["role"] == "tool" and "built with GPUI" in m["content"] for m in messages))
+            self.assertFalse(any("Unrelated cloud documentation" in str(m["content"]) for m in messages))
+            yield StreamEvent(StreamEventType.TEXT_DELTA, text_delta=TextDelta("Found the GPUI client."))
+            yield StreamEvent(StreamEventType.MESSAGE_COMPLETE, finish_reason="stop")
+
+        self.agent.session.client.chat_completion = model
+        events = [
+            event async for event in self.agent.run(
+                "I was fiddling with a GPUI desktop client a while ago"
+            )
+        ]
+
+        self.assertEqual(calls, 1)
+        tools = [event for event in events if event.type == AgentEventType.TOOL_CALL_START]
+        self.assertEqual([event.data["arguments"]["path"] for event in tools], ["ite-desktop/README.md"])
+        self.assertIn("Found the GPUI client", events[-1].data["response"])
+
+    async def test_structured_read_recovers_without_an_extra_model_round(self) -> None:
+        (self.config.cwd / "Cargo.toml").write_text('[package]\nname = "desktop"\n', encoding="utf-8")
+        calls = 0
+
+        async def model(messages, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                yield StreamEvent(
+                    StreamEventType.TOOL_CALL_COMPLETE,
+                    tool_call=ToolCall("read-manifest", "read_file", {"path": "Cargo.toml"}),
+                )
+            else:
+                result = next(m for m in messages if m.get("tool_call_id") == "read-manifest")
+                self.assertIn('"name": "desktop"', result["content"])
+                yield StreamEvent(
+                    StreamEventType.TEXT_DELTA, text_delta=TextDelta("The package is desktop.")
+                )
+            yield StreamEvent(StreamEventType.MESSAGE_COMPLETE, finish_reason="stop")
+
+        self.agent.session.client.chat_completion = model
+        events = [event async for event in self.agent.run("Inspect the package manifest.")]
+
+        self.assertEqual(calls, 2)
+        tool = next(event for event in events if event.type == AgentEventType.TOOL_CALL_COMPLETE)
+        self.assertEqual(tool.data["name"], "read_toml")
+        self.assertTrue(tool.data["success"])
+
     async def test_retries_empty_reply_after_tool_execution(self) -> None:
         fake_client = _SequenceClient()
         self.agent.session.client = fake_client

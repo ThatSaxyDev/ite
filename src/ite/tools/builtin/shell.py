@@ -157,6 +157,7 @@ _SHELL_RUNNER_EXTRA_PATH_CANDIDATES = (
 _SHELL_SESSION_BUFFER_LIMIT = 128 * 1024
 _SHELL_SESSION_CHUNK_SIZE = 4096
 _SHELL_PROGRESS_HEARTBEAT_SECONDS = 5.0
+_GIT_CONFIG_OVERRIDE = re.compile(r"GIT_CONFIG_(?:COUNT|(?:KEY|VALUE)_[0-9]+)")
 
 
 @dataclass
@@ -647,13 +648,18 @@ class _ShellCommonTool(Tool):
         shell_environment = self.config.shell_environment
 
         if not shell_environment.ignore_default_excludes:
-            for pattern in shell_environment.exclude_patterns:
-                keys_to_remove = [
-                    k for k in env.keys() if fnmatch.fnmatch(k.upper(), pattern.upper())
-                ]
-
-                for k in keys_to_remove:
-                    del env[k]
+            keys_to_remove = {
+                key for key in env
+                if any(
+                    fnmatch.fnmatch(key.upper(), pattern.upper())
+                    for pattern in shell_environment.exclude_patterns
+                )
+            }
+            # Git requires the count and indexed key/value pairs to travel together.
+            if any(_GIT_CONFIG_OVERRIDE.fullmatch(key) for key in keys_to_remove):
+                keys_to_remove.update(key for key in env if _GIT_CONFIG_OVERRIDE.fullmatch(key))
+            for key in keys_to_remove:
+                del env[key]
 
         if shell_environment.set_vars:
             env.update(shell_environment.set_vars)
@@ -677,7 +683,10 @@ class _ShellCommonTool(Tool):
 
 class ShellTool(_ShellCommonTool):
     name = "shell"
-    description = "Execute a shell command. Use this for running system commands, scripts and CLI tools. WARNING: Do NOT use this for git inspection commands (git log, git diff, git show, git blame, etc.) — git will auto-launch `less` as its pager on the PTY and hang waiting for input. Use the dedicated git_log, git_diff, git_status, git_branch, git_remote, git_commit, and git_push tools instead. If you MUST use shell for git, always prefix with GIT_PAGER=cat or use --no-pager."
+    description = (
+        "Execute a shell command, script, or CLI tool. Git paging is disabled by default. "
+        "Prefer the dedicated Git tools when they support the operation."
+    )
 
     schema = ShellParams
 
@@ -747,6 +756,8 @@ class ShellTool(_ShellCommonTool):
             return path_error
 
         env = self._build_environment()
+        # Git sees the PTY as a terminal and can wait for pager input mid-command.
+        env["GIT_PAGER"] = "cat"
 
         if sys.platform == "win32":
             shell_cmd = ["cmd.exe", "/c", params.command]

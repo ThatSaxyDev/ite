@@ -12,6 +12,9 @@ class AgentEventType(str, Enum):
     AGENT_START = "agent_start"
     AGENT_END = "agent_end"
     AGENT_ERROR = "agent_error"
+    MODEL_REQUEST_START = "model_request_start"
+    MODEL_REQUEST_END = "model_request_end"
+    MODEL_RETRY = "model_retry"
 
     # text streaming
     TEXT_DELTA = "text_delta"
@@ -120,6 +123,8 @@ class AgentEvent:
         call_id: str,
         name: str,
         result: ToolResult,
+        *,
+        elapsed_seconds: float | None = None,
     ) -> AgentEvent:
         return cls(
             type=AgentEventType.TOOL_CALL_COMPLETE,
@@ -133,6 +138,7 @@ class AgentEvent:
                 "diff": result.diff.to_diff() if result.diff else None,
                 "truncated": result.truncated,
                 "exit_code": result.exit_code,
+                "elapsed_seconds": elapsed_seconds,
             },
         )
 

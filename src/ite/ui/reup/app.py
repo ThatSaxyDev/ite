@@ -316,7 +316,7 @@ from .settings import AppFooter, SettingsPanel
 from .widgets.conversation import ConversationScroll
 from .widgets.prompt_area import ReupPromptTextArea
 from .widgets.message_row import UserMessageRow
-from .widgets.state import SessionRunState, ShellSessionCardState
+from .widgets.state import SessionRunState, ShellSessionCardState, format_turn_duration
 from .adapters.tui_adapter import ReupTUIAdapter
 from .widgets.tool_cards import CompactToolCard, ShellToolCard, ToolCardStack
 from .widgets.remote_bridge import RemoteBridgeCard, RemoteBridgeField, UpdateCommandBox
@@ -1405,6 +1405,8 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
             return
         conversation = self.query_one("#conversation", VerticalScroll)
         await self._dedupe_activity_indicators(conversation)
+        if version is not None and version != self._activity_version:
+            return
         content = self._render_activity_indicator_text(label)
         widget = self._activity_widget
         mounted_new_widget = False
@@ -1415,11 +1417,10 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
             mounted_new_widget = True
             self._message_count += 1
             self._refresh_empty_state()
-        if (
-            widget is None
-            or self._activity_widget is not widget
-            or (version is not None and version != self._activity_version)
-        ):
+        # The newer update owns visibility and may already be using this widget.
+        if version is not None and version != self._activity_version:
+            return
+        if widget is None or self._activity_widget is not widget:
             if mounted_new_widget:
                 try:
                     await widget.remove()
@@ -1583,11 +1584,14 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
                 return
             if not self._is_turn_running:
                 return
+            timing = self._run_state().timing
+            label = (
+                f"Receiving response · round {timing.model_rounds}"
+                if timing is not None and timing.model_rounds
+                else self._progress_state_label()
+            )
             self.run_worker(
-                self._show_activity_indicator(
-                    self._progress_state_label(),
-                    version,
-                ),
+                self._show_activity_indicator(label, version),
                 exclusive=False,
             )
 
@@ -1605,6 +1609,10 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
             (label or "Thinking").strip().title() or "Thinking",
             style=f"bold {styles['fg']}",
         )
+        timing = self._run_state().timing
+        if timing is not None:
+            elapsed = format_turn_duration(time.monotonic() - timing.started_at)
+            content.append(f" · {elapsed}", style=styles["muted"])
         return content
 
 

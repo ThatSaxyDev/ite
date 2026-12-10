@@ -466,7 +466,9 @@ def _decode_json_body(body: str) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _refresh_cloud_session(session: CloudSession) -> CloudSession | None:
+def _refresh_cloud_session(
+    session: CloudSession, *, rejected_access_token: str | None = None
+) -> CloudSession | None:
     with _CLOUD_SESSION_REFRESH_LOCK:
         refresh_source = session
         current = _load_cloud_session()
@@ -475,7 +477,7 @@ def _refresh_cloud_session(session: CloudSession) -> CloudSession | None:
             and current.api_url == session.api_url
             and current.client_id == session.client_id
         ):
-            if current.is_access_valid:
+            if current.is_access_valid and current.access_token != rejected_access_token:
                 return current
             if current.refresh_token and current.refresh_token != session.refresh_token:
                 refresh_source = current
@@ -735,7 +737,12 @@ def has_stored_cloud_auth(config: Config) -> bool:
     return bool(existing.refresh_token)
 
 
-def get_cloud_session(config: Config) -> CloudSession | None:
+def get_cloud_session(
+    config: Config,
+    *,
+    verify_access: bool = True,
+    rejected_access_token: str | None = None,
+) -> CloudSession | None:
     if not config.cloud_auth_enabled:
         return None
 
@@ -751,7 +758,10 @@ def get_cloud_session(config: Config) -> CloudSession | None:
         return None
 
     try:
-        if existing.is_access_valid:
+        if existing.is_access_valid and existing.access_token != rejected_access_token:
+            if not verify_access:
+                # Inference validates the bearer on its own authenticated request.
+                return existing
             status, payload = _get_json(
                 f"{existing.api_url.rstrip('/')}/auth/me",
                 access_token=existing.access_token,
@@ -759,7 +769,9 @@ def get_cloud_session(config: Config) -> CloudSession | None:
             if status == 200 and bool(payload.get("ok")):
                 return existing
 
-        refreshed = _refresh_cloud_session(existing)
+        refreshed = _refresh_cloud_session(
+            existing, rejected_access_token=rejected_access_token
+        )
         return refreshed
     except (CloudAuthError, CloudConnectionError):
         return None

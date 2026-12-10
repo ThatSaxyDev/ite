@@ -62,7 +62,7 @@ from .adapters.registry import StreamingCommandOutput, build_command_context
 from .widgets.learning_status import LearningStatusBody
 from .widgets.prompt_area import ReupPromptTextArea
 from .widgets.message_row import UserMessageRow
-from .widgets.state import SessionRunState, ShellSessionCardState
+from .widgets.state import SessionRunState, ShellSessionCardState, TurnTiming, format_turn_duration
 from .widgets.side_panels import (
     ChangeReviewSidePanel,
     CommandsSidePanel,
@@ -2017,6 +2017,7 @@ class TurnMixin:
         session_id: str | None = None,
         add_to_feed: bool = True,
     ) -> None:
+        submitted_at = time.monotonic()
         rendered_message = display_message or message
         await self.ensure_agent()
         target_session_id = session_id or self._active_session_id()
@@ -2100,6 +2101,7 @@ class TurnMixin:
             prepared
         )
         active_agent.session.pending_attachment_paths = []
+        run_state.timing = TurnTiming(submitted_at)
         run_state.active_turn_task = asyncio.create_task(
             self._agent_turn(
                 active_agent,
@@ -2168,6 +2170,7 @@ class TurnMixin:
             self._settle_goal_turn_work(session_id)
             run_state.active_turn_task = None
             run_state.is_turn_running = False
+            run_state.timing = None
             if self._active_session_id() == session_id:
                 self._send_meta_frame = 0
             if run_state.context_meter_floor_pct is not None and not completed_normally:
@@ -2221,10 +2224,11 @@ class TurnMixin:
         attachment_turn_id: str | None = None,
     ) -> None:
         try:
-            async for event in agent.run(
-                message, user_model_content=user_model_content
-            ):
-                await self.handle_agent_event(event, session_id, turn_id)
+            async with contextlib.aclosing(
+                agent.run(message, user_model_content=user_model_content)
+            ) as events:
+                async for event in events:
+                    await self.handle_agent_event(event, session_id, turn_id)
         except Exception as exc:
             error_str = str(exc)
             run_state = self._run_state(session_id)
@@ -2390,6 +2394,24 @@ class TurnMixin:
         run_state = self._run_state(session_id)
         if turn_id != run_state.active_turn_id:
             return
+        timing = run_state.timing
+        if event.type in (
+            AgentEventType.MODEL_REQUEST_START,
+            AgentEventType.MODEL_REQUEST_END,
+            AgentEventType.MODEL_RETRY,
+        ):
+            if timing is not None:
+                if event.type == AgentEventType.MODEL_REQUEST_END:
+                    return
+                if event.type == AgentEventType.MODEL_REQUEST_START:
+                    timing.model_rounds += 1
+                    label = self._progress_state_label()
+                else:
+                    label = f"Retrying model · round {timing.model_rounds}"
+                if session_id == self._active_session_id():
+                    self._cancel_activity_resume_timer()
+                    self._set_loading_state(label, busy=True)
+            return
         await self._broadcast_remote_agent_event(session_id, turn_id, event)
         self._record_goal_event_metrics(session_id, event)
         if self._telegram_service is not None and self._telegram_service.running:
@@ -2406,6 +2428,14 @@ class TurnMixin:
             self._cancel_activity_resume_timer()
             self._activity_version += 1
             await self._hide_activity_indicator(self._activity_version)
+            if timing is not None and timing.model_rounds:
+                conversation = self.query_one("#conversation", VerticalScroll)
+                await conversation.mount(
+                    Static(
+                        Text(format_turn_duration(time.monotonic() - timing.started_at), style="dim"),
+                        classes="block turn-timing",
+                    )
+                )
             await self._post_turn_change_summary()
             self.refresh_header()
             self._schedule_usage_meta_refresh_for_cloud_model()
@@ -2424,7 +2454,8 @@ class TurnMixin:
                 run_state.turn_made_progress = True
                 self._cancel_activity_resume_timer()
                 self._activity_version += 1
-                await self._hide_activity_indicator(self._activity_version)
+                if self._activity_widget is not None:
+                    await self._hide_activity_indicator(self._activity_version)
                 await self.stream_assistant_delta(content)
                 self._schedule_activity_indicator_resume()
             return

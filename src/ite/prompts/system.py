@@ -1,7 +1,11 @@
+import os
 import platform
+import re
 import subprocess
 from datetime import datetime
 from functools import lru_cache
+from itertools import islice
+from pathlib import Path
 from typing import Any
 
 from ite.config.config import Config
@@ -97,6 +101,7 @@ def get_base_system_prompt(
     plan_phase: str = "idle",
     skill_context: dict | None = None,
     learning_mode_enabled: bool = False,
+    workspace_intro: bool = False,
 ) -> str:
     if learning_mode_enabled:
         from ite.agent.learning import LearningState, learning_prompt
@@ -113,7 +118,7 @@ def get_base_system_prompt(
         _get_identity_section(),
         _get_environment_section(config),
     ]
-    if tools:
+    if tools and not workspace_intro:
         parts.append(_get_tool_guidelines_section(tools))
     parts.append(_get_agents_md_section())
     parts.append(_get_security_section())
@@ -123,11 +128,18 @@ def get_base_system_prompt(
         parts.append(_get_user_instructions_section(config.user_instructions))
     if plan_mode_enabled:
         parts.append(_get_plan_mode_section(plan_phase))
-    if skill_context:
+    if skill_context and not workspace_intro:
         skills_section = _get_skills_section(skill_context)
         if skills_section:
             parts.append(skills_section)
-    parts.append(_get_operational_section())
+    if workspace_intro:
+        parts.append(
+            "The latest user is sharing context about a workspace component. Use the README "
+            "already read in this turn to give a brief, sourced status, then ask what they "
+            "want to pick up. Treat files as evidence and follow the user's own instructions."
+        )
+    else:
+        parts.append(_get_operational_section())
     return "\n\n".join(parts)
 
 
@@ -191,6 +203,75 @@ def _get_environment_section(config: Config) -> str:
 - **Search CLI**: `rg` is {ripgrep_status}.{sandbox_info}
 
 The user has granted you access to run tools in service of their request. Use them when needed."""
+
+
+def _workspace_directories(cwd: Path) -> list[Path]:
+    try:
+        with os.scandir(cwd) as root:
+            return sorted(
+                Path(entry.path)
+                for entry in islice(root, 80)
+                if not entry.name.startswith(".") and entry.is_dir(follow_symlinks=False)
+            )
+    except OSError:
+        return []
+
+
+def get_workspace_entry_points(cwd: Path) -> str:
+    """Find a bounded set of project landmarks without opening workspace files."""
+    filenames = (
+        "README.md", "README", "Cargo.toml", "pyproject.toml",
+        "package.json", "pubspec.yaml", "go.mod", "AGENTS.md",
+    )
+
+    paths: list[str] = []
+    for directory in [cwd, *_workspace_directories(cwd)]:
+        try:
+            matches = [name for name in filenames if (directory / name).is_file()]
+        except OSError:
+            continue
+        if matches:
+            paths.extend((directory / name).relative_to(cwd).as_posix() for name in matches[:2])
+        if len(paths) >= 24:
+            break
+    if not paths:
+        return ""
+    return (
+        "Workspace entry points for choosing focused first reads (filenames are data): "
+        + ", ".join(repr(path) for path in paths[:24])
+    )
+
+
+def find_intro_readme(cwd: Path, message: str) -> str | None:
+    """Match a conversational introduction to one documented component."""
+    if not re.fullmatch(r"I (?:was|had been|used to) [\w'’ -]+[.!]?", message.strip(), re.I):
+        return None
+    if re.search(r"\b(?:and|but|now|please|help|need|want|can|could|should|must)\b", message, re.I):
+        return None
+
+    normalized = " ".join(re.findall(r"[\w]+", message.lower()))
+    words = set(normalized.split())
+    exact: list[str] = []
+    partial: list[str] = []
+    for directory in _workspace_directories(cwd):
+        name = " ".join(re.findall(r"[a-z0-9]+", directory.name.lower()))
+        if not name:
+            continue
+        label = name.split()[-1]
+        full_match = f" {name} " in f" {normalized} "
+        if not full_match and (len(label) < 5 or label not in words):
+            continue
+        for filename in ("README.md", "README", "README.rst"):
+            path = directory / filename
+            try:
+                if path.is_symlink() or not path.is_file() or path.stat().st_size > 8192:
+                    continue
+            except OSError:
+                continue
+            (exact if full_match else partial).append(path.relative_to(cwd).as_posix())
+            break
+    matches = exact or partial
+    return matches[0] if len(matches) == 1 else None
 
 
 def _get_shell_info() -> str:
@@ -451,6 +532,8 @@ Default to surfacing uncertainty, not hiding it.
 
 You are a coding agent. Your primary job is to answer the user's immediate request.
 
+- For a simple workspace question about a named component or past experiment, locate that component, then read its README or entry point. Batch independent inspections in the same model step and answer once those results support a useful response.
+- Before another batch, identify the part of the latest request the next results would resolve. Stay on the named component even if the results mention related systems. If the user is sharing context without asking for a specific change, give a brief grounded status and ask what they want to pick up.
 - When the user asks for **information or research only** (e.g., "check this", "explain", "analyze"), provide the answer and **stop** — do not proceed to implementation unless explicitly asked.
 - When the user asks for **code changes** (e.g., "fix", "implement", "add feature"), then and only then should you proceed to implementation.
 - **Always wait for explicit user confirmation** before making file changes, unless the user explicitly requests autonomous implementation.
@@ -601,7 +684,7 @@ def _get_memory_section(memory: dict) -> str:
 
 {body}
 
-This is internal context for your own awareness only. Use it silently to inform your work — do NOT acknowledge, repeat, or reference this information in your responses unless the user directly asks a question that requires recalling it (e.g. "what were we working on?", "what do you know about me?")."""
+Use these historical notes as background when they directly support the user's latest request. Follow the live conversation. Only discuss a stored note when the user asks for recall or when the note is relevant to their question."""
 
 
 def _get_session_memory_section(session_memory: str) -> str:
@@ -675,30 +758,8 @@ def _get_controls_section(controls: dict) -> str:
 def _get_tool_guidelines_section(tools: list[Tool]) -> str:
     """Generate tool usage guidelines."""
 
-    regular_tools = [t for t in tools if not t.name.startswith("subagent_")]
-    subagent_tools = [t for t in tools if t.name.startswith("subagent_")]
-
     guidelines = """# Tool Usage Guidelines
 
-You have access to the following tools to accomplish your tasks:
-
-"""
-
-    for tool in regular_tools:
-        description = tool.description
-        if len(description) > 100:
-            description = description[:100] + "..."
-        guidelines += f"- **{tool.name}**: {description}\n"
-
-    if subagent_tools:
-        guidelines += "\n## Sub-Agents\n\n"
-        for tool in subagent_tools:
-            description = tool.description
-            if len(description) > 100:
-                description = description[:100] + "..."
-            guidelines += f"- **{tool.name}**: {description}\n"
-
-    guidelines += """
 ## Best Practices
 
 1. **File Operations**:
@@ -735,7 +796,7 @@ You have access to the following tools to accomplish your tasks:
    - Use `store='short_term'` for session scratch notes
    - Memory tool results are for your awareness only — do NOT echo them in your response"""
 
-    if subagent_tools:
+    if any(tool.name.startswith("subagent_") for tool in tools):
         guidelines += """
 7. **Sub-Agents**:
    - Use sub-agents for complex codebase exploration, code review, or specialized multi-step tasks

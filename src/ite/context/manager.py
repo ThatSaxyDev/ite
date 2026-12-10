@@ -331,7 +331,9 @@ class ContextManager:
         skill_context = self._skill_provider() if self._skill_provider else None
         return user_memory, session_memory, skill_context
 
-    def get_prompt_layers(self, current_user_text: str | None = None) -> list[dict[str, Any]]:
+    def get_prompt_layers(
+        self, current_user_text: str | None = None, *, workspace_intro: bool = False
+    ) -> list[dict[str, Any]]:
         learning = self._learning_provider() if self._learning_provider else None
         learning_enabled = bool(learning and learning.enabled)
         user_memory, session_memory, skill_context = self._load_prompt_state(current_user_text)
@@ -365,6 +367,7 @@ class ContextManager:
             plan_phase=self._plan_phase,
             skill_context=skill_context,
             learning_mode_enabled=learning_enabled,
+            workspace_intro=workspace_intro,
         )
         if base_system_prompt:
             layers.append(
@@ -452,20 +455,20 @@ class ContextManager:
                 }
             )
 
-        if transcript_tail:
-            layers.append(
-                {
-                    "name": "transcript_tail",
-                    "messages": transcript_tail,
-                }
-            )
-
         durable_memory_prompt = get_memory_prompt(durable_memory)
         if durable_memory_prompt:
             layers.append(
                 {
                     "name": "durable_memory",
                     "messages": [{"role": "system", "content": durable_memory_prompt}],
+                }
+            )
+
+        if transcript_tail:
+            layers.append(
+                {
+                    "name": "transcript_tail",
+                    "messages": transcript_tail,
                 }
             )
 
@@ -478,9 +481,11 @@ class ContextManager:
             })
         return layers
 
-    def get_prompt_messages(self, current_user_text: str | None = None) -> list[dict[str, Any]]:
+    def get_prompt_messages(
+        self, current_user_text: str | None = None, *, workspace_intro: bool = False
+    ) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = []
-        for layer in self.get_prompt_layers(current_user_text):
+        for layer in self.get_prompt_layers(current_user_text, workspace_intro=workspace_intro):
             messages.extend(layer["messages"])
         return messages
 

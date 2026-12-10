@@ -1,7 +1,10 @@
+import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from ite.config.config import Config
 from ite.git.working_tree import working_tree_change_set
@@ -15,6 +18,7 @@ from ite.tools.builtin.git_tools import (
     GitRemoteTool,
     GitStatusTool,
 )
+from ite.tools.builtin.shell import ShellTool
 from ite.tools.registry import create_default_registry
 
 
@@ -42,6 +46,36 @@ def _commit_file(cwd: Path, path: str, content: str, message: str) -> None:
 
 
 class GitToolTests(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipIf(sys.platform == "win32", "Requires the POSIX shell PTY")
+    async def test_shell_git_log_skips_pager_and_runs_remaining_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ,
+            {
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "color.ui",
+                "GIT_CONFIG_VALUE_0": "false",
+                "GIT_PAGER": "cat; sleep 10",
+                "TERM": "xterm",
+            },
+        ):
+            cwd = Path(td)
+            repo = cwd / "ite"
+            repo.mkdir()
+            _init_repo(repo)
+            _run_git(repo, "config", "commit.gpgSign", "false")
+            _commit_file(repo, "app.py", "print('hi')\n", "initial commit")
+            (repo / "pending.txt").touch()
+
+            tool = ShellTool(Config(cwd=cwd, api_key="test"))
+            command = 'git -C ite log --oneline -20; echo "---"; git -C ite status --short | head -20'
+            result = await tool.execute(
+                ToolInvocation(params={"command": command, "timeout": 2}, cwd=cwd)
+            )
+
+            self.assertTrue(result.success, msg=result.error)
+            self.assertIn("initial commit", result.output)
+            self.assertEqual(result.output.splitlines()[-2:], ["---", "?? pending.txt"])
+
     async def test_git_status_reports_clean_repo(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cwd = Path(td)

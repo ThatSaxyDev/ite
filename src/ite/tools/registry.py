@@ -109,6 +109,41 @@ class ToolRegistry:
     def get_schemas(self) -> list[dict[str, Any]]:
         return [tool.to_openai_schema() for tool in self.get_tools()]
 
+    def resolve_structured_read(
+        self,
+        name: str | None,
+        params: dict[str, Any],
+        *,
+        plan_mode_enabled: bool,
+        plan_phase: str,
+    ) -> tuple[str, dict[str, str]] | None:
+        if name != "read_file":
+            return None
+        from pydantic import ValidationError
+
+        from ite.tools.builtin.read_file import ReadFileParams, ReadFileTool
+
+        tool = self.get(name)
+        if not isinstance(tool, ReadFileTool):
+            return None
+        try:
+            args = ReadFileParams.model_validate(params).model_dump()
+        except ValidationError:
+            return None
+        decision = self._policy.evaluate(
+            tool_name=name,
+            params=args,
+            metadata=tool.get_metadata(args),
+            plan_mode_enabled=plan_mode_enabled,
+            plan_phase=plan_phase,
+        )
+        target = decision.redirect_to
+        if target not in {"read_json", "read_toml", "read_yaml"}:
+            return None
+        if not any(tool.name == target and tool.kind == ToolKind.READ for tool in self.get_tools()):
+            return None
+        return target, {"path": args["path"]}
+
     def get_tool_contracts(self) -> dict[str, dict[str, Any]]:
         contracts: dict[str, dict[str, Any]] = {}
         for tool in self.get_tools():

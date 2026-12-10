@@ -4,8 +4,10 @@ import re
 from typing import Any
 
 from rich.console import Group
+from rich.style import Style
 from rich.text import Text
 from textual import events
+from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
 from textual.css.query import NoMatches
@@ -46,6 +48,7 @@ class CompactToolCard(Static):
     BINDINGS = [
         Binding("enter", "toggle_expanded", "Toggle details", show=False),
         Binding("space", "toggle_expanded", "Toggle details", show=False),
+        Binding("m", "toggle_full", "More / less", show=False),
     ]
 
     def __init__(
@@ -112,33 +115,41 @@ class CompactToolCard(Static):
     def action_toggle_expanded(self) -> None:
         if not self.has_completed_content:
             return
-        if not self.expanded:
-            self.expanded = True
-            self.show_full = False
-        elif self.truncated and not self.show_full:
-            self.show_full = True
-        elif self.truncated and self.show_full:
-            self.show_full = False
-        else:
-            self.expanded = False
-            self.show_full = False
+        self.expanded = not self.expanded
+        self.show_full = False
         self._refresh_content()
 
-    def on_click(self, event: events.Click) -> None:
-        if not self.has_completed_content:
+    def action_toggle_full(self) -> None:
+        if not (self.expanded and self.truncated):
             return
-        event.stop()
-        self.action_toggle_expanded()
+        self.show_full = not self.show_full
+        self._refresh_content()
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "toggle_full":
+            return self.expanded and self.truncated
+        return super().check_action(action, parameters)
+
+    def on_click(self, event: events.Click) -> None:
+        control = event.style.meta.get("tool_card_control")
+        if control == "header":
+            event.stop()
+            self.action_toggle_expanded()
+        elif control == "overflow":
+            event.stop()
+            self.action_toggle_full()
 
     def _refresh_content(self) -> None:
         header = self._disclosure_header()
-        blocks = self._visible_blocks()
-        renderables: list[Any] = [header, *blocks]
+        header.stylize(Style(meta={"tool_card_control": "header"}))
+        renderables: list[Any] = [header]
         if self.truncated and self.expanded:
-            if self.show_full:
-                renderables.append(Text("[less]", style=self.less_style or "bold"))
-            else:
-                renderables.append(Text("[more]", style=self.more_style or "bold"))
+            label = "[less]" if self.show_full else "[more]"
+            style = self.less_style if self.show_full else self.more_style
+            toggle = Text(label, style=style or "bold")
+            toggle.stylize(Style(meta={"tool_card_control": "overflow"}))
+            renderables.append(toggle)
+        renderables.extend(self._visible_blocks())
         self.update(Group(*renderables))
 
     def _disclosure_header(self) -> Text:
@@ -291,8 +302,9 @@ class ToolCardStack(Vertical):
         self._refresh_content()
 
     def on_click(self, event: events.Click) -> None:
-        event.stop()
-        self.action_toggle_expanded()
+        if event.widget is self._header:
+            event.stop()
+            self.action_toggle_expanded()
 
     def _refresh_content(self) -> None:
         count = len(self._body.children)
