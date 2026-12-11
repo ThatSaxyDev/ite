@@ -153,6 +153,7 @@ class RemoteRuntimeServer:
         github_connect: MaybeAsync | None = None,
         github_disconnect: MaybeAsync | None = None,
         github_status: MaybeAsync | None = None,
+        desktop_action: MaybeAsync | None = None,
         access_checker: MaybeAsync | None = None,
         transport: str = "direct",
         runtime_id: str | None = None,
@@ -166,6 +167,7 @@ class RemoteRuntimeServer:
         self._github_connect = github_connect
         self._github_disconnect = github_disconnect
         self._github_status = github_status
+        self._desktop_action = desktop_action
         self._access_checker = access_checker
         self._transport = "relay" if str(transport or "").strip().lower() == "relay" else "direct"
         self._runtime_id_override = str(runtime_id or "").strip()
@@ -1029,6 +1031,18 @@ class RemoteRuntimeServer:
                 await self._build_state_payload(),
                 request_id=request_id,
             )
+            return
+        if msg_type == "desktop_action" and self._desktop_action is not None:
+            try:
+                result = await self._call(self._desktop_action, payload)
+            except ValueError as exc:
+                await self._send(client, "error", {"message": str(exc)}, request_id=request_id)
+                return
+            except Exception:
+                logger.exception("Desktop action failed")
+                await self._send(client, "error", {"message": "The desktop action could not complete."}, request_id=request_id)
+                return
+            await self._send(client, "desktop_result", result, request_id=request_id)
             return
         if msg_type == "submit_prompt":
             message_text = str(payload.get("message") or "").strip()

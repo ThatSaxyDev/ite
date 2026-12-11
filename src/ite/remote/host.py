@@ -11,15 +11,32 @@ from pathlib import Path
 from typing import Any
 from typing import Awaitable
 from typing import Callable
+from urllib.parse import urlsplit
 
 from ite.agent.agent import Agent
 from ite.agent.events import AgentEvent, AgentEventType
+from ite.agent.next_prompt import predict_next_prompt
 from ite.agent.session import Session
 from ite.agent.session_manager import SessionManager, SessionSnapshot
-from ite.config.config import Config
-from ite.config.loader import ensure_workspace_layout, load_config
+from ite.attachments import (
+    MAX_ATTACHMENTS,
+    AttachmentManager,
+    build_user_model_content,
+    build_user_text_with_manifest,
+)
+from ite.config.config import Config, DEFAULT_CONTEXT_WINDOW
+from ite.config.loader import (
+    ensure_workspace_layout,
+    load_config,
+    load_saved_custom_provider,
+    save_saved_custom_provider,
+    save_system_config,
+    save_voice_settings,
+)
+from ite.model_metadata import detect_vision_from_model_name, is_subq_savant_model
 from ite.remote.commands import is_slash_command, parse_command, run_headless_command
 from ite.ui.tool_narrative import progress_label
+from ite.voice import VoiceRecorder, VoiceRecorderError, transcribe_voice_file
 
 from .protocol import (
     build_remote_transcript,
@@ -49,6 +66,7 @@ class HostRunState:
     last_error_message: str = ""
     activity_label: str = ""
     activity_busy: bool = False
+    shell_input_calls: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -90,6 +108,12 @@ class HeadlessRuntimeHost:
     # github_* callbacks (broker + local `gh`), published in build_state so a
     # reconnecting app re-renders without another round-trip.
     _github_state: dict[str, Any] = field(default_factory=dict, init=False)
+    _desktop_models: dict[str, dict[str, Any]] = field(default_factory=dict, init=False)
+    _desktop_local: bool = field(default=False, init=False)
+    _suggestion_task: asyncio.Task[None] | None = field(default=None, init=False)
+    _wants_desktop_suggestions: bool = field(default=False, init=False)
+    _voice_recorder: VoiceRecorder | None = field(default=None, init=False)
+    _voice_expires_at: float = field(default=0.0, init=False)
 
     @classmethod
     def create(
@@ -124,6 +148,7 @@ class HeadlessRuntimeHost:
         )
 
     async def start(self, *, transport: str = "relay") -> RemoteRuntimeServer:
+        self._desktop_local = transport == "direct"
         if self._agent is None:
             await self._ensure_agent()
         server = RemoteRuntimeServer(
@@ -136,6 +161,7 @@ class HeadlessRuntimeHost:
             github_connect=self.github_connect,
             github_disconnect=self.github_disconnect,
             github_status=self.github_status,
+            desktop_action=self.desktop_action if transport == "direct" else None,
             access_checker=self.access_checker or self._has_remote_access,
             transport=transport,
         )
@@ -149,6 +175,12 @@ class HeadlessRuntimeHost:
         previous = None
         while self._server is not None:
             session = self._session
+            if self._voice_recorder and (
+                time.monotonic() >= self._voice_expires_at or not self._server.has_authenticated_clients()
+            ):
+                recorder, self._voice_recorder = self._voice_recorder, None
+                await recorder.cancel()
+                await self._publish_state()
             if session is not None and self._server.is_running:
                 state = (session.session_id, session.subagent_runtime.live_state())
                 if state != previous:
@@ -231,6 +263,13 @@ class HeadlessRuntimeHost:
                 "workspace": str(self.cwd),
                 "model": str(self.config.model_name or ""),
                 "approval_mode": str(self.config.approval.value),
+                "model_source": self.config.model.source_kind or "",
+                "reasoning_effort": self.config.model.reasoning_effort or "",
+                "reasoning_profile": self._desktop_reasoning_profile(),
+                "hooks_enabled": self.config.hooks_enabled,
+                "context_window": self.config.model.context_window,
+                "voice_enabled": self.config.voice.enabled,
+                "voice_recording": self._voice_recorder is not None,
                 "plan_mode_enabled": bool(session.plan_mode_enabled) if session else False,
                 "plan_phase": str(session.plan_phase) if session else "idle",
                 "learning": session.learning.to_dict() if session else None,
@@ -238,12 +277,13 @@ class HeadlessRuntimeHost:
                 "is_turn_running": bool(run_state.is_turn_running),
                 "activity_label": str(run_state.activity_label or ""),
                 "activity_busy": bool(run_state.activity_busy),
-                "awaiting_shell_input": False,
+                "awaiting_shell_input": bool(run_state.shell_input_calls),
                 "turn_had_error": bool(run_state.turn_had_error),
                 "last_error_message": str(run_state.last_error_message or ""),
                 # A command asked for a surface the runtime cannot render (a
                 # picker, a new thread). The client opens the matching modal.
                 "pending_command_ui": str(self._pending_command_ui or ""),
+                "goal": session.goal_state.to_dict() if session and session.goal_state else None,
             },
             "delegated_work": session.subagent_runtime.live_state() if session else [],
             "open_sessions": self._list_open_sessions(session_id, run_state),
@@ -252,6 +292,351 @@ class HeadlessRuntimeHost:
             "change_feed": list(self._change_feed),
             "github": dict(self._github_state) if self._github_state else {"linked": False},
         }
+
+    async def desktop_action(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Native shell actions available to authenticated local clients."""
+        from ite.commands import build_registry
+        from ite.remote.commands import UI_ONLY_COMMANDS
+
+        action = payload.get("action")
+        if action == "catalog":
+            self._wants_desktop_suggestions = True
+            return {"commands": [
+                {"name": item.name, "description": item.description, "variants": item.variants}
+                for item in build_registry().all_commands()
+                if item.name not in UI_ONLY_COMMANDS
+            ]}
+        if action == "account":
+            from ite.cloud import get_activity, get_cloud_entitlements_result, get_usage_summary, has_stored_cloud_auth
+
+            if not self.config.cloud_auth_enabled or not await asyncio.to_thread(has_stored_cloud_auth, self.config):
+                return {"account": {"state": "signed_out"}}
+            access = await asyncio.to_thread(get_cloud_entitlements_result, self.config)
+            if not access.auth.is_valid:
+                return {"account": {"state": str(access.auth.state), "message": access.auth.message}}
+            user = access.user or {}
+            summary = await asyncio.to_thread(get_usage_summary, self.config)
+            pro = any(access.entitlements.get(key) for key in ("proAccess", "remoteCompanion", "bundledInference"))
+            plan = ("Pro plan" if pro else "Free plan") if access.metadata_available else "Plan unavailable"
+            quotas = (summary or {}).get("quotas") or {}
+            windows = {}
+            for key in ("fiveHour", "sevenDay"):
+                quota = quotas.get(key) or {}
+                if not quota:
+                    continue
+                reset = quota.get("fullWindowClearAt") or quota.get("nextResetAt")
+                reset_label = ""
+                if reset:
+                    with contextlib.suppress(ValueError):
+                        local = datetime.fromisoformat(str(reset)).astimezone()
+                        reset_label = local.strftime("%a, %b %d at %H:%M")
+                windows[key] = {
+                    "usedUsdCents": quota.get("usedUsdCents"),
+                    "capUsdCents": quota.get("capUsdCents"),
+                    "reset": reset_label,
+                }
+            activity = await asyncio.to_thread(get_activity, self.config) if pro else None
+            return {"account": {
+                "state": "signed_in",
+                "name": user.get("name") or "",
+                "email": user.get("email") or "",
+                "plan": plan,
+                "pro": pro,
+                "quotas": windows,
+                "daily_tokens": (activity or {}).get("dailyTokens") or {},
+            }}
+        if action == "inventory":
+            from ite import __version__
+
+            session = self._session
+            if session is None:
+                return {"inventory": {}}
+            names = sorted({tool.name for tool in session.tool_registry.get_tools()})
+            provider = urlsplit(self.config.base_url or "").hostname
+            connections = session.mcp_manager.get_all_servers()
+            return {"inventory": {
+                "provider": "iTE" if self.config.model.source_kind == "bundled" else provider or "Local",
+                "version": __version__,
+                "tools": names,
+                "agents": [name.removeprefix("subagent_") for name in names if name.startswith("subagent_")],
+                "skills": [skill["name"] for skill in session.list_available_skills()],
+                "connections": [
+                    {"name": row.get("name"), "status": row.get("status")}
+                    for row in connections
+                ],
+                "open_island": self.config.integrations.open_island.enabled,
+            }}
+        if action == "models":
+            from ite.cloud import get_bundled_models, has_stored_cloud_auth
+
+            saved = await asyncio.to_thread(load_saved_custom_provider)
+            self._desktop_models = {}
+            options = [
+                {"name": name, "label": name, "source": "saved", "context_window": item.get("context_window") or 0}
+                for name, item in sorted(saved.items())
+            ]
+            if self.config.cloud_auth_enabled and await asyncio.to_thread(has_stored_cloud_auth, self.config):
+                models = await asyncio.to_thread(get_bundled_models, self.config)
+                self._desktop_models = {
+                    str(item["model_name"]): item for item in models if item.get("model_name")
+                }
+                options.extend(
+                    {"name": name, "label": item.get("label") or name, "source": "bundled",
+                     "context_window": item.get("context_window") or 0}
+                    for name, item in self._desktop_models.items()
+                )
+            await self._publish_state()
+            return {"models": options}
+        if action == "working_changes":
+            return {"working_changes": await asyncio.to_thread(self._desktop_working_changes)}
+        if action == "shell_input":
+            from ite.tools.builtin.shell import send_input_to_shell_run
+
+            text = payload.get("text")
+            pending = self._run_state.shell_input_calls
+            if not isinstance(text, str) or not text or len(pending) != 1:
+                raise ValueError("A single running shell command must be waiting for input.")
+            call_id = next(iter(pending))
+            if not await send_input_to_shell_run(call_id, text, append_newline=True):
+                raise ValueError("That command is no longer accepting input.")
+            pending.discard(call_id)
+            await self._publish_state()
+            return {"ok": True}
+        if action == "voice_start":
+            from ite.cloud import has_stored_cloud_auth
+
+            if not self.config.voice.enabled:
+                raise ValueError("Enable Flow in settings before recording.")
+            if not self.config.voice.groq_api_key and not await asyncio.to_thread(has_stored_cloud_auth, self.config):
+                raise ValueError("Sign in to iTE Cloud or configure a voice provider before recording.")
+            if self._voice_recorder is not None:
+                raise ValueError("Voice recording is already running.")
+            recorder = VoiceRecorder()
+            self._voice_recorder = recorder
+            self._voice_expires_at = time.monotonic() + 180
+            try:
+                await recorder.start()
+            except VoiceRecorderError as exc:
+                self._voice_recorder = None
+                raise ValueError(str(exc)) from exc
+            return {"voice_recording": True}
+        if action == "voice_stop":
+            recorder = self._voice_recorder
+            self._voice_recorder = None
+            if recorder is None:
+                raise ValueError("There is no active voice recording.")
+            audio = None
+            try:
+                audio = await recorder.stop()
+                result = await transcribe_voice_file(self.config, audio)
+                return {"voice_recording": False, "voice_text": result.transcript.strip()}
+            except Exception as exc:
+                raise ValueError("Voice transcription could not complete.") from exc
+            finally:
+                if audio is not None:
+                    audio.unlink(missing_ok=True)
+        if action == "voice_config":
+            enabled = payload.get("enabled")
+            key = payload.get("api_key")
+            if enabled is not None and not isinstance(enabled, bool):
+                raise ValueError("Voice enablement must be on or off.")
+            if key is not None and not isinstance(key, str):
+                raise ValueError("Enter a valid transcription API key.")
+            await asyncio.to_thread(save_voice_settings, enabled=enabled, groq_api_key=key)
+            if enabled is not None:
+                self.config.voice.enabled = enabled
+            if key is not None:
+                self.config.voice.groq_api_key = key
+            await self._publish_state()
+            return {"ok": True}
+        if self._run_state.is_turn_running or (self._command_task and not self._command_task.done()):
+            raise ValueError("Wait for the active work to finish.")
+        if action in ("git_stage", "git_unstage", "git_commit", "git_push"):
+            from ite.git.working_tree import commit_changes, git_outbound_state, push_current_branch, stage_path, unstage_path
+
+            if action in ("git_stage", "git_unstage"):
+                path = str(payload.get("path") or "")
+                tree = await asyncio.to_thread(self._desktop_working_changes)
+                if not any(item["path"] == path for item in tree["items"]):
+                    raise ValueError("The selected path is no longer in the working tree changes.")
+                handler = stage_path if action == "git_stage" else unstage_path
+                result = await asyncio.to_thread(handler, self.cwd, path)
+            elif action == "git_commit":
+                message = str(payload.get("message") or "").strip()
+                if not message:
+                    raise ValueError("Enter a commit message.")
+                result = await asyncio.to_thread(commit_changes, self.cwd, message=message)
+            else:
+                outbound = await asyncio.to_thread(git_outbound_state, self.cwd, timeout=3)
+                if outbound is None or outbound.target_label != payload.get("target"):
+                    raise ValueError("The push destination changed. Refresh the working tree and review it again.")
+                result = await asyncio.to_thread(push_current_branch, self.cwd)
+            if not result.ok:
+                raise ValueError(result.message)
+            return {"working_changes": await asyncio.to_thread(self._desktop_working_changes), "notice": result.message}
+        if action == "prompt_with_files":
+            message = str(payload.get("message") or "").strip()
+            paths = payload.get("paths")
+            if (
+                not message
+                or is_slash_command(message)
+                or not isinstance(paths, list)
+                or not 1 <= len(paths) <= MAX_ATTACHMENTS
+                or not all(isinstance(path, str) and path.strip() for path in paths)
+            ):
+                raise ValueError("Provide a prompt and one or more valid file paths.")
+            await self._ensure_agent()
+            staging = uuid.uuid4().hex
+            manager = AttachmentManager(self.cwd)
+            staged, errors = await asyncio.to_thread(manager.stage_paths, paths, staging)
+            if errors or not staged:
+                manager.cleanup_turn(staging)
+                raise ValueError("\n".join(errors) or "The selected files could not be attached.")
+            try:
+                prepared = build_user_text_with_manifest(message, staged, self.cwd)
+                content = await asyncio.to_thread(
+                    build_user_model_content,
+                    message,
+                    staged,
+                    self.cwd,
+                    supports_vision=self.config.model.supports_vision,
+                )
+                if self._run_state.is_turn_running:
+                    raise ValueError("Wait for the active turn to finish.")
+                await self._start_turn(prepared, display_message=message, user_model_content=content, attachment_turn_id=staging)
+            except BaseException:
+                manager.cleanup_turn(staging)
+                raise
+            return {"ok": True}
+        if action in ("new_thread", "close_thread"):
+            if self._session and any(
+                run["status"] in ("queued", "running")
+                for run in self._session.subagent_runtime.live_state()
+            ):
+                raise ValueError("Stop or finish delegated work before changing threads.")
+            if self._suggestion_task:
+                self._suggestion_task.cancel()
+            await self.save_session()
+            if action == "close_thread":
+                current_id = self._active_session_id()
+                saved = self._list_open_sessions(current_id, self._run_state)
+                for item in saved:
+                    if item["session_id"] != current_id and await self.restore_session(item["session_id"]):
+                        return {"ok": True}
+            previous_agent = self._agent
+            self._agent = None
+            try:
+                await self._ensure_agent()
+            except Exception:
+                self._agent = previous_agent
+                raise
+            if previous_agent:
+                await previous_agent.__aexit__(None, None, None)
+            self._run_state = HostRunState()
+            self._pending_command_ui = ""
+        elif action in ("select_model", "add_provider"):
+            name = str(payload.get("name") or "")
+            source = str(payload.get("source") or "")
+            if action == "add_provider":
+                base_url = str(payload.get("base_url") or "").strip()
+                api_key = str(payload.get("api_key") or "").strip()
+                name = name.strip()
+                url = urlsplit(base_url)
+                local = url.hostname in ("localhost", "127.0.0.1", "::1")
+                if (
+                    not name or not url.hostname or url.username or url.password
+                    or url.query or url.fragment
+                    or (url.scheme != "https" and not (local and url.scheme == "http"))
+                ):
+                    raise ValueError("Enter a model name and an HTTPS endpoint or a loopback HTTP endpoint.")
+                if not api_key and not local:
+                    raise ValueError("An API key is required for this endpoint.")
+                api_key = api_key or "ollama"
+                source = "saved"
+                item = {}
+                await asyncio.to_thread(
+                    save_saved_custom_provider, api_key=api_key, base_url=base_url, model_name=name
+                )
+            elif source == "saved":
+                item = (await asyncio.to_thread(load_saved_custom_provider)).get(name)
+                if item is None:
+                    raise ValueError("That saved provider is unavailable.")
+                api_key, base_url = item["api_key"], item["base_url"]
+            elif source == "bundled" and name in self._desktop_models:
+                item = self._desktop_models[name]
+                api_key, base_url = "", ""
+            else:
+                raise ValueError("Choose a model from the current catalog.")
+            if self._session and self._session.client:
+                await self._session.client.close()
+            self.config.api_key = api_key
+            self.config.base_url = base_url
+            self.config.model_name = name
+            self.config.model.source_kind = source
+            self.config.model.context_window = int(item.get("context_window") or DEFAULT_CONTEXT_WINDOW)
+            self.config.model.context_window_source = item.get("context_window_source")
+            self.config.model.supports_vision = detect_vision_from_model_name(name)
+            self.config.model.reasoning_effort = None
+        elif action == "reasoning":
+            effort = payload.get("effort")
+            if effort not in self._desktop_reasoning_profile().get("levels", []):
+                raise ValueError("That reasoning level is unavailable for this model.")
+            self.config.model.reasoning_effort = effort
+        else:
+            raise ValueError("This desktop action is unavailable.")
+        if action in ("select_model", "add_provider", "reasoning"):
+            await asyncio.to_thread(
+                save_system_config,
+                api_key=self.config.api_key or "",
+                base_url=self.config.base_url or "",
+                model_name=self.config.model_name,
+                context_window=self.config.model.context_window,
+                context_window_source=self.config.model.context_window_source,
+                source_kind=self.config.model.source_kind,
+                reasoning_effort=self.config.model.reasoning_effort,
+            )
+        await self._publish_state()
+        return {"ok": True}
+
+    def _desktop_reasoning_profile(self) -> dict[str, Any]:
+        model = self.config.model
+        name = model.name.casefold()
+        profile = self._desktop_models.get(model.name, {}).get("reasoning")
+        supported = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+        if model.source_kind == "bundled" and isinstance(profile, dict):
+            levels = [level for level in profile.get("levels") or [] if level in supported]
+            if levels:
+                default = profile.get("defaultLevel")
+                return {"levels": levels, "defaultLevel": default if default in levels else levels[0]}
+        if is_subq_savant_model(name):
+            return {"levels": ["low", "high", "max"], "defaultLevel": "high"}
+        if model.source_kind == "bundled" and ("deepseek-v4" in name or "deepseek-flash" in name):
+            return {"levels": ["none", "low", "high", "max"], "defaultLevel": "low"}
+        return {}
+
+    def _desktop_working_changes(self) -> dict[str, Any]:
+        from ite.git.working_tree import git_outbound_state, working_tree_change_set
+        from ite.ui.reup.change_views import build_change_card_payload
+
+        changes = working_tree_change_set(self.cwd, timeout=3)
+        result = {"items": [], "title": "Working tree"}
+        if changes is not None:
+            result = build_change_card_payload(
+                changes, cwd=self.cwd, title="Working tree", verb="Changed", footer="", mode="git"
+            )
+            self._add_desktop_patches(result, changes)
+            staged = {diff.path for diff in changes.staged_changes}
+            unstaged = {diff.path for diff in changes.unstaged_changes + changes.untracked_changes}
+            for item, diff in zip(result["items"], changes.changes, strict=False):
+                item["staged"] = diff.path in staged
+                item["unstaged"] = diff.path in unstaged
+        outbound = git_outbound_state(self.cwd, timeout=3)
+        if outbound is not None:
+            result["branch"] = outbound.branch
+            if outbound.has_remote:
+                result["push_target"] = outbound.target_label
+                result["ahead"] = outbound.ahead_count
+        return result
 
     def _session_title(self) -> str:
         session = self._session
@@ -500,8 +885,17 @@ class HeadlessRuntimeHost:
         if result.ok and result.followup_prompt and not self._run_state.is_turn_running:
             await self._start_turn(result.followup_prompt, display_message=command_line)
 
-    async def _start_turn(self, message: str, *, display_message: str | None = None) -> None:
+    async def _start_turn(
+        self,
+        message: str,
+        *,
+        display_message: str | None = None,
+        user_model_content: str | list[dict] | None = None,
+        attachment_turn_id: str | None = None,
+    ) -> None:
         assert self._session is not None
+        if self._suggestion_task:
+            self._suggestion_task.cancel()
         self._run_state.active_turn_id += 1
         turn_id = self._run_state.active_turn_id
         self._run_state.is_turn_running = True
@@ -511,19 +905,38 @@ class HeadlessRuntimeHost:
         self._run_state.activity_label = "Thinking"
         self._published_activity_label = "Thinking"
         await self._publish_state()
-        self._turn_task = asyncio.create_task(self._run_turn(message, turn_id, display_message=display_message))
+        self._turn_task = asyncio.create_task(self._run_turn(
+            message, turn_id, display_message=display_message, user_model_content=user_model_content,
+            attachment_turn_id=attachment_turn_id,
+        ))
 
-    async def _run_turn(self, message: str, turn_id: int, *, display_message: str | None = None) -> None:
+    async def _run_turn(
+        self,
+        message: str,
+        turn_id: int,
+        *,
+        display_message: str | None = None,
+        user_model_content: str | list[dict] | None = None,
+        attachment_turn_id: str | None = None,
+    ) -> None:
         assert self._agent is not None and self._session is not None
         session_id = str(self._session.session_id)
         pending_execute = False
+        final_reply = ""
         try:
-            async for event in self._agent.run(message):
+            events = (
+                self._agent.run(message, user_model_content=user_model_content)
+                if user_model_content is not None
+                else self._agent.run(message)
+            )
+            async for event in events:
                 if event.type == AgentEventType.AGENT_START and display_message:
                     event.data["message"] = display_message
                 await self._handle_event(event, session_id=session_id, turn_id=turn_id)
                 if event.type == AgentEventType.PLAN_READY:
                     pending_execute = await self._handle_plan_ready(event)
+                if event.type == AgentEventType.AGENT_END:
+                    final_reply = str(event.data.get("response") or "")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -543,9 +956,12 @@ class HeadlessRuntimeHost:
                 }
             )
         finally:
+            if attachment_turn_id:
+                AttachmentManager(self.cwd).cleanup_turn(attachment_turn_id)
             self._run_state.is_turn_running = False
             self._run_state.activity_busy = False
             self._run_state.activity_label = ""
+            self._run_state.shell_input_calls.clear()
             self._published_activity_label = ""
             self._turn_task = None
             self._append_change_feed()
@@ -556,6 +972,28 @@ class HeadlessRuntimeHost:
 
         if pending_execute:
             await self._start_turn(Agent.PLAN_EXECUTE_PROMPT)
+        elif self._wants_desktop_suggestions and final_reply and not self._run_state.turn_had_error:
+            self._suggestion_task = asyncio.create_task(
+                self._publish_next_prompt(session_id, turn_id, display_message or message, final_reply)
+            )
+
+    async def _publish_next_prompt(
+        self, session_id: str, turn_id: int, message: str, reply: str
+    ) -> None:
+        session = self._session
+        if session is None:
+            return
+        suggestion = await predict_next_prompt(session.client, message, reply)
+        if (
+            suggestion
+            and session_id == self._active_session_id()
+            and turn_id == self._run_state.active_turn_id
+            and not self._run_state.is_turn_running
+        ):
+            await self._publish_event({
+                "session_id": session_id, "turn_id": turn_id,
+                "event": {"type": "next_prompt", "data": {"content": suggestion}},
+            })
 
     async def _handle_event(
         self, event: AgentEvent, *, session_id: str, turn_id: int
@@ -569,8 +1007,20 @@ class HeadlessRuntimeHost:
         await self._publish_activity_if_changed()
         if event.type == AgentEventType.TOOL_CALL_START:
             self._on_tool_start(event)
+        elif event.type == AgentEventType.TOOL_CALL_PROGRESS and event.data.get("name") in _SHELL_TOOL_NAMES:
+            meta = event.data.get("metadata") or {}
+            call_id = str(event.data.get("call_id") or "")
+            pending = self._run_state.shell_input_calls
+            was_waiting = bool(pending)
+            if call_id and meta.get("input_capable") and meta.get("awaiting_input"):
+                pending.add(call_id)
+            elif call_id:
+                pending.discard(call_id)
+            if bool(pending) != was_waiting:
+                await self._publish_state()
         elif event.type == AgentEventType.TOOL_CALL_COMPLETE:
             self._on_tool_complete(event)
+            self._run_state.shell_input_calls.discard(str(event.data.get("call_id") or ""))
         await self._publish_event(
             serialize_agent_event(event, session_id=session_id, turn_id=turn_id)
         )
@@ -612,14 +1062,17 @@ class HeadlessRuntimeHost:
 
     def _start_command_feed_entry(self, command_line: str) -> str:
         """Open a command-feed entry so the app can show the command running."""
+        from ite.ui.reup._helpers import redact_sensitive_command_text
+
+        visible_command = redact_sensitive_command_text(command_line)
         self._command_seq += 1
         command_id = f"cmd_{self._command_seq}"
-        command, args = parse_command(command_line)
+        command, args = parse_command(visible_command)
         self._command_feed.append(
             {
                 "id": command_id,
                 "session_id": self._active_session_id(),
-                "command": str(command_line).strip(),
+                "command": visible_command,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "status": "running",
                 "output": "",
@@ -707,6 +1160,8 @@ class HeadlessRuntimeHost:
             )
         except Exception:
             return
+        if self._desktop_local:
+            self._add_desktop_patches(payload, change_set)
         self._change_seq += 1
         self._change_feed.append(
             {
@@ -717,6 +1172,17 @@ class HeadlessRuntimeHost:
             }
         )
         self._change_feed = self._change_feed[-_CHANGE_FEED_LIMIT:]
+
+    @staticmethod
+    def _add_desktop_patches(payload: dict[str, Any], change_set: Any) -> None:
+        remaining = 24_000
+        for item, diff in zip(payload["items"], change_set.changes, strict=False):
+            if remaining <= 0:
+                break
+            patch = diff.to_diff()
+            limit = min(4800, remaining)
+            item["patch"] = patch[:limit] + ("\n… patch truncated" if len(patch) > limit else "")
+            remaining -= len(item["patch"])
 
     async def cancel_turn(self) -> None:
         task = self._turn_task
@@ -947,6 +1413,11 @@ class HeadlessRuntimeHost:
         return approved
 
     async def shutdown(self) -> None:
+        if self._voice_recorder is not None:
+            await self._voice_recorder.cancel()
+            self._voice_recorder = None
+        if self._suggestion_task:
+            self._suggestion_task.cancel()
         if self._delegation_task:
             self._delegation_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

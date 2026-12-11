@@ -778,9 +778,9 @@ class TurnMixin:
         self, messages: list[dict[str, Any]], show_loading: bool = True
     ) -> None:
         conversation = self.query_one("#conversation", VerticalScroll)
-        await conversation.remove_children()
         self._message_count = 0
         self._reset_session_local_ui_state()
+        await conversation.remove_children()
 
         # Show loading indicator during hydration
         loading_widget: Static | None = None
@@ -2071,6 +2071,8 @@ class TurnMixin:
             return
         workspace = self._workspace_for_session_id(session_id)
         is_visible_session = self._active_session_id() == session_id
+        if is_visible_session:
+            self._clear_next_prompt_suggestion()
         if add_to_feed and not suppress_user_echo and is_visible_session:
             await self.add_user_message(rendered_message)
             await self._broadcast_remote_state()
@@ -2161,7 +2163,7 @@ class TurnMixin:
         completed_normally = False
 
         try:
-            await run_state.active_turn_task
+            final_reply = await run_state.active_turn_task
             self._settle_goal_turn_work(session_id)
             run_state.active_turn_task = None
             run_state.is_turn_running = False
@@ -2232,7 +2234,20 @@ class TurnMixin:
             forked = await self._apply_pending_session_fork(session_id)
             if not forked:
                 await self._queue_goal_continuation_if_ready(session_id)
+                continuing = bool(
+                    run_state.auto_resume_payload or run_state.queued_turn_payload
+                )
                 await self._dispatch_queued_payload_if_ready()
+                if (
+                    not continuing
+                    and isinstance(final_reply, str)
+                    and final_reply.strip()
+                    and self._active_session_id() == session_id
+                    and run_state.active_turn_id == turn_id
+                ):
+                    self._queue_next_prompt_suggestion(
+                        active_agent.session, rendered_message, final_reply
+                    )
         elif (
             self._active_session_id() == session_id
             and run_state.failure_recovery_payload is not None
@@ -2255,13 +2270,16 @@ class TurnMixin:
         *,
         user_model_content: str | list[dict] | None = None,
         attachment_turn_id: str | None = None,
-    ) -> None:
+    ) -> str | None:
+        final_reply = None
         try:
             async with contextlib.aclosing(
                 agent.run(message, user_model_content=user_model_content)
             ) as events:
                 async for event in events:
                     await self.handle_agent_event(event, session_id, turn_id)
+                    if event.type == AgentEventType.AGENT_END:
+                        final_reply = event.data.get("response")
         except Exception as exc:
             error_str = str(exc)
             run_state = self._run_state(session_id)
@@ -2292,6 +2310,7 @@ class TurnMixin:
                 AttachmentManager(
                     self._workspace_for_session_id(session_id)
                 ).cleanup_turn(attachment_turn_id)
+        return final_reply
 
 
     def _goal_session_for_id(self, session_id: str) -> Session | None:

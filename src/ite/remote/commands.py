@@ -33,6 +33,8 @@ UI_ONLY_COMMANDS = {
     "/theme",
     "/new",
     "/close",
+    "/exit",
+    "/quit",
 }
 
 #: A UI request the remote knows how to satisfy with a modal.

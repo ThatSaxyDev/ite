@@ -41,6 +41,10 @@
     border: none;
 }
 
+#prompt .text-area--placeholder {
+    color: $foreground-muted;
+}
+
 #composer-flow-control {
     display: none;
     width: auto;

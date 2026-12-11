@@ -1,4 +1,5 @@
 import tempfile
+from types import SimpleNamespace
 import unittest
 from io import StringIO
 from pathlib import Path
@@ -103,6 +104,60 @@ class MemoryBehaviorTests(unittest.IsolatedAsyncioTestCase):
         agent.session.client.chat_completion = fail_if_called  # type: ignore[method-assign]
         response = await self._collect_text(agent.run("What test tool should we use here?"))
         self.assertIn("use pytest for tests", response.lower())
+
+    async def test_truncated_semantic_preview_is_not_the_whole_answer(self) -> None:
+        async with Agent(Config(cwd=self.base_path, api_key="test")) as agent:
+            session = agent.session
+            assert session is not None
+            session.memory_manager.set_entry(
+                "semantic",
+                "build-process",
+                "The build process has a separate preparation and verification stage. " * 4,
+            )
+            query = "What is the build process?"
+            bundle = session.memory_manager.load_prompt_memory(query)
+            self.assertTrue(bundle["semantic"]["build-process"].endswith("..."))
+
+            async def answer(*args, **kwargs):
+                yield StreamEvent(StreamEventType.TEXT_DELTA, text_delta=TextDelta("Build and verify."))
+                yield StreamEvent(StreamEventType.MESSAGE_COMPLETE, finish_reason="stop")
+
+            session.client.chat_completion = answer
+            self.assertEqual(await self._collect_text(agent.run(query)), "Build and verify.")
+
+    async def test_tool_inventory_uses_the_current_session_registry(self) -> None:
+        config = Config(
+            cwd=self.base_path,
+            api_key="test",
+            allowed_tools=["read_file", "demo__search", "demo__offline"],
+        )
+        async with Agent(config) as agent:
+            session = agent.session
+            assert session is not None
+            session.memory_manager.set_entry(
+                "semantic", "tool-selection-surface", "This old note names an obsolete tool."
+            )
+            registry = session.tool_registry
+            registry.register_mcp_tool(SimpleNamespace(name="demo__search", available=True))
+            registry.register_mcp_tool(SimpleNamespace(name="demo__offline", available=False))
+
+            async def unexpected_model_call(*args, **kwargs):
+                self.fail("The tool list should come from the session registry.")
+                yield  # pragma: no cover
+
+            session.client.chat_completion = unexpected_model_call
+            query = "What tools does the agent have available?"
+            self.assertEqual(
+                await self._collect_text(agent.run(query, user_model_content=query)),
+                "`demo__search`, `read_file`",
+            )
+            registry.unregister_mcp_server("demo")
+            self.assertEqual(
+                await self._collect_text(
+                    agent.run("So what's the actual list? Can you just list the tool names for me?")
+                ),
+                "`read_file`",
+            )
 
     async def test_unrelated_question_is_not_answered_from_incidental_memory_match(self) -> None:
         workspace = self.base_path / "ws-incidental-match"

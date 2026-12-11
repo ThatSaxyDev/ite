@@ -852,7 +852,13 @@ class LLMClientTests(unittest.IsolatedAsyncioTestCase):
                 },
             ),
         ):
-            text = await client.complete_text([{"role": "user", "content": "hello"}])
+            messages = [{"role": "user", "content": "hello"}]
+            with self.assertRaises(RuntimeError):
+                await client.complete_text(messages, allow_provider_fallback=False)
+            self.assertEqual(client.config.model.source_kind, "bundled")
+            client._non_stream_response.assert_not_awaited()
+
+            text = await client.complete_text(messages)
 
         self.assertEqual(text, "Recovered locally.")
         self.assertEqual(client.config.model_name, "ollama/deepseek-r1")

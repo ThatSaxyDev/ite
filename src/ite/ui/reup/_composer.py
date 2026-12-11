@@ -19,6 +19,7 @@ from textual.app import App, ComposeResult, ScreenStackError, SystemCommand
 from textual.binding import Binding
 from textual.command import CommandPalette
 from textual.containers import Container, Horizontal, HorizontalScroll, ScrollableContainer, Vertical, VerticalScroll
+from textual.content import Content
 from textual.css.query import NoMatches
 from textual.message import Message
 from textual.screen import ModalScreen
@@ -28,6 +29,7 @@ from textual.widgets import Button, Footer, Header, Input, Select, Static, TextA
 from ite.agent.agent import Agent
 from ite.agent.events import AgentEvent, AgentEventType
 from ite.agent.learning import is_learning_enabled
+from ite.agent.next_prompt import predict_next_prompt
 from ite.agent.session import Session
 from ite.agent.session_manager import SessionManager, SessionSnapshot
 
@@ -94,6 +96,8 @@ from .composer_views import (
 
 class ComposerMixin:
     """Extracted mixin for _composer."""
+
+    _next_prompt_revision = 0
 
 
     def _update_composer_meta_line(self) -> None:
@@ -1557,6 +1561,7 @@ class ComposerMixin:
     @on(TextArea.Changed, "#prompt")
 
     def on_prompt_changed(self, _event: TextArea.Changed) -> None:
+        self._clear_next_prompt_suggestion()
         if self._suppress_history_reset_once:
             self._suppress_history_reset_once = False
             self._sync_command_palette(self.query_one("#prompt", TextArea).text)
@@ -1758,6 +1763,62 @@ class ComposerMixin:
         return False
 
 
+    def _clear_next_prompt_suggestion(self) -> None:
+        self._next_prompt_revision += 1
+        if not self.is_mounted:
+            return
+        self.workers.cancel_group(self, "next-prompt")
+        try:
+            prompt = self.query_one("#prompt", TextArea)
+        except (NoMatches, ScreenStackError):
+            return
+        if prompt.placeholder:
+            prompt.placeholder = ""
+            self._resize_composer_for_prompt()
+
+
+    def _queue_next_prompt_suggestion(
+        self, session: Session, user_message: str, reply: str
+    ) -> None:
+        if not self.is_mounted:
+            return
+        prompt = self.query_one("#prompt", TextArea)
+        if (
+            prompt.text
+            or prompt.disabled
+            or self._is_turn_running
+            or self._turn_action_payload is not None
+            or session.pending_attachment_paths
+        ):
+            return
+        self._run_worker_safely(
+            self._suggest_next_prompt(
+                session, user_message, reply, self._next_prompt_revision
+            ),
+            group="next-prompt",
+            exclusive=True,
+        )
+
+
+    async def _suggest_next_prompt(
+        self, session: Session, user_message: str, reply: str, revision: int
+    ) -> None:
+        suggestion = await predict_next_prompt(session.client, user_message, reply)
+        if (
+            not suggestion
+            or revision != self._next_prompt_revision
+            or self._session_id(session) != self._active_session_id()
+            or self._is_turn_running
+            or self._turn_action_payload is not None
+            or session.pending_attachment_paths
+        ):
+            return
+        prompt = self.query_one("#prompt", TextArea)
+        if not prompt.text and not prompt.disabled:
+            prompt.placeholder = suggestion
+            self._resize_composer_for_prompt()
+
+
     def _resize_composer_for_prompt(self) -> None:
         prompt = self.query_one("#prompt", TextArea)
         prompt_row = self.query_one("#prompt-row", Horizontal)
@@ -1776,6 +1837,12 @@ class ComposerMixin:
         prompt_lines = min(
             max(line_count, self.MIN_PROMPT_LINES), self.MAX_PROMPT_LINES
         )
+        if not prompt.text and prompt.placeholder:
+            # Match TextArea's placeholder wrapping, including wide characters.
+            hint_lines = Content.from_text(prompt.placeholder).wrap(
+                max(1, prompt.content_size.width)
+            )
+            prompt_lines = max(prompt_lines, len(hint_lines))
         prompt_height = prompt_lines + self.PROMPT_TOP_PAD
         container_height = (
             prompt_height
@@ -1971,6 +2038,7 @@ class ComposerMixin:
 
 
     def _clear_composer_after_submit(self, *, clear_attachments: bool = False) -> None:
+        self._clear_next_prompt_suggestion()
         prompt = self.query_one("#prompt", TextArea)
         session = getattr(getattr(self, "agent", None), "session", None)
         history_text = attachment_copy_text(

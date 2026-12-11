@@ -979,6 +979,7 @@ class LLMClient:
         max_tokens: int | None = None,
         temperature: float | None = None,
         purpose: str = "text",
+        allow_provider_fallback: bool = True,
     ) -> str:
         if self._is_cloud_model():
             return await self._cloud_complete_text(
@@ -986,6 +987,7 @@ class LLMClient:
                 max_tokens=max_tokens,
                 temperature=temperature,
                 purpose=purpose,
+                allow_provider_fallback=allow_provider_fallback,
             )
 
         client = self.get_client()
@@ -1165,8 +1167,9 @@ class LLMClient:
         max_tokens: int | None = None,
         temperature: float | None = None,
         purpose: str = "text",
+        allow_provider_fallback: bool = True,
     ) -> str:
-        session = self._resolve_cloud_session()
+        session = await asyncio.to_thread(self._resolve_cloud_session)
         if session is None:
             raise RuntimeError(
                 "Cloud session is missing or expired. Run `/login` and try again."
@@ -1195,7 +1198,11 @@ class LLMClient:
             ) from exc
 
         if status_code != 200 or not payload.get("ok"):
-            if await self._activate_saved_provider_fallback() if self._should_bypass_bundled_error(payload) else False:
+            if (
+                allow_provider_fallback
+                and self._should_bypass_bundled_error(payload)
+                and await self._activate_saved_provider_fallback()
+            ):
                 return await self.complete_text(
                     messages,
                     max_tokens=max_tokens,

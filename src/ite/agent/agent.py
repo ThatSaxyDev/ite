@@ -34,6 +34,18 @@ from ite.utils.errors import is_context_overflow_error
 
 logger = logging.getLogger(__name__)
 
+_TOOL_INVENTORY_REQUEST = re.compile(
+    r"(?:so )?(?:what(?:'s| is) the actual list\? )?"
+    r"(?:(?:what|which) tools (?:are (?:currently )?available|"
+    r"(?:do you|does (?:the agent|ite)) have(?: access to)?(?: available)?|can you use)"
+    r"(?: (?:to you|right now|in (?:this|the current) session))?"
+    r"|what are (?:the|your) (?:available )?tools(?: in this session)?"
+    r"|(?:(?:can|could|would) you )?(?:please )?(?:just )?"
+    r"(?:list|show(?: me)?) (?:the |your )?(?:available )?tools?"
+    r"(?: names| (?:available|you (?:have(?: access to)?|can use)))?"
+    r"(?: (?:for me|right now|in (?:this|the current) session))?)[?!.]*"
+)
+
 
 def _encode_image_part(image_path: str) -> dict:
     """Encode an image file as a base64 data-URL multimodal content part."""
@@ -352,16 +364,31 @@ class Agent:
             yield AgentEvent.text_complete(recall, final=True)
             yield AgentEvent.agent_end(recall)
             return
-        direct_memory_answer = None if self.config.subagent_worker else self._direct_memory_answer(session, message)
-        if direct_memory_answer is not None:
+        direct_answer = None
+        if not self.config.subagent_worker:
+            query = " ".join(message.casefold().replace("’", "'").split())
+            if (
+                (user_model_content is None or user_model_content == message)
+                and _TOOL_INVENTORY_REQUEST.fullmatch(query)
+            ):
+                session.increment_turn()
+                names = sorted({tool.name for tool in session.tool_registry.get_tools()})
+                direct_answer = (
+                    ", ".join(f"`{name}`" for name in names)
+                    if names
+                    else "No tools are available in this session."
+                )
+            else:
+                direct_answer = self._direct_memory_answer(session, message)
+        if direct_answer is not None:
             session.context_manager.add_user_message(message)
-            session.context_manager.add_assistant_message(direct_memory_answer)
+            session.context_manager.add_assistant_message(direct_answer)
             await session.hook_system.trigger_after_agent(
                 user_message=message,
-                agent_response=direct_memory_answer,
+                agent_response=direct_answer,
             )
-            yield AgentEvent.text_complete(direct_memory_answer, final=True)
-            yield AgentEvent.agent_end(direct_memory_answer)
+            yield AgentEvent.text_complete(direct_answer, final=True)
+            yield AgentEvent.agent_end(direct_answer)
             return
         session.context_manager.add_user_message(message)
         session.change_history.begin_batch(message)
@@ -901,11 +928,16 @@ class Agent:
         if not is_query_anchored_to_key(user_text, str(memory_key)):
             return None
 
-        summary = str(summary).strip()
-        if not summary:
+        record = session.memory_manager.get_entry(
+            "semantic", memory_key, increment_access=False
+        )
+        value = " ".join(str((record or {}).get("value") or "").split())
+        # Prompt memory may contain a clipped preview. Let the model answer
+        # with the rest of the context when the preview omits any of the value.
+        if not value or value != str(summary).strip():
             return None
 
-        return summary if summary.endswith(".") else f"{summary}."
+        return value if value.endswith(".") else f"{value}."
 
     async def _seed_planning_todos_if_needed(
         self,

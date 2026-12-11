@@ -1081,6 +1081,7 @@ class ThreadsMixin:
         self._run_state().running_subagent_call_ids.clear()
         self._run_state().running_wait_subagent_call_ids.clear()
         if self.is_mounted:
+            self._clear_next_prompt_suggestion()
             self._apply_aside_panel_state()
 
 
@@ -1115,10 +1116,9 @@ class ThreadsMixin:
         self.refresh_header()
 
         conversation = self.query_one("#conversation", VerticalScroll)
-        await conversation.remove_children()
-
         self._message_count = 0
         self._reset_session_local_ui_state()
+        await conversation.remove_children()
         self._suppress_agents_recommendation_once = True
         self._refresh_empty_state()
         await self._broadcast_remote_state()
@@ -1239,9 +1239,9 @@ class ThreadsMixin:
             self.agent = fresh_agent
             self.refresh_header()
             conversation = self.query_one("#conversation", VerticalScroll)
-            await conversation.remove_children()
             self._message_count = 0
             self._reset_session_local_ui_state()
+            await conversation.remove_children()
             self._refresh_empty_state()
 
         if closed_agent is not None:

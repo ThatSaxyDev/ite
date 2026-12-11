@@ -22,12 +22,25 @@ class ReupPromptTextArea(TextArea):
     def action_newline(self) -> None:
         self.insert("\n")
 
+    def on_resize(self, _event: events.Resize) -> None:
+        if self.placeholder:
+            resize = getattr(self.app, "_resize_composer_for_prompt", None)
+            if callable(resize):
+                self.call_after_refresh(resize)
+
     def on_key(self, event: events.Key) -> None:
         handler = getattr(self.app, "handle_prompt_palette_key", None)
         if callable(handler) and handler(event):
             event.stop()
             if hasattr(event, "prevent_default"):
                 event.prevent_default()
+            return
+        if event.key == "tab" and not self.text and self.placeholder:
+            suggestion = str(self.placeholder)
+            self.placeholder = ""
+            self.insert(suggestion)
+            event.stop()
+            event.prevent_default()
             return
         if event.key in {"shift+enter", "ctrl+j"}:
             event.stop()
