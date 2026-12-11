@@ -29,6 +29,9 @@ class SpawnSubagentParams(BaseModel):
     write_paths: list[str] = Field(default_factory=list, max_length=128, description="Exact file or directory scopes for implementer.")
     operations: list[WriteOperation] = Field(default_factory=list, description="Granted mutation operations for implementer.")
     include_local: bool = Field(False, description="Capture scoped uncommitted files as part of the baseline.")
+    review_commit: str | None = Field(
+        None, description="For a commit review, HEAD or its Git SHA. Give this to every Reviewer to attach the actual diff."
+    )
     review_of: str | None = Field(None, description="Implementer run ID to review with code_reviewer.")
 
     def launch_arguments(self) -> dict[str, Any]:
@@ -204,21 +207,28 @@ class SpawnSubagentsTool(SpawnSubagentTool):
         failures: list[dict[str, Any]] = []
         reused_count = 0
         resolved: list[dict[str, str]] = []
+        pinned_commits: dict[tuple[str | None, str], str] = {}
 
         for request in params.requests:
             selected_subagent, requested_subagent = self._resolve_subagent_name(
                 runtime=runtime,
                 requested=request.subagent,
             )
+            arguments = request.launch_arguments()
+            commit_key = (request.repository_path, request.review_commit) if request.review_commit else None
+            if commit_key in pinned_commits:
+                arguments["review_commit"] = pinned_commits[commit_key]
             try:
                 run, reused_existing = await runtime.spawn(
                     subagent=selected_subagent,
                     parent_tool_call_id=invocation.call_id,
-                    **request.launch_arguments(),
+                    **arguments,
                 )
             except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
                 failures.append({"subagent": request.subagent, "goal": request.goal, "error": str(exc)})
                 continue
+            if commit_key is not None and run.review_commit is not None:
+                pinned_commits[commit_key] = run.review_commit
             runs.append(run.to_dict())
             if reused_existing:
                 reused_count += 1

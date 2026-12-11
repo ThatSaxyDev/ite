@@ -21,6 +21,7 @@ from ite.cloud.request_budget import http_settings
 from ite.config.config import Config
 from ite.config.config import DEFAULT_CLOUD_CLIENT_ID
 from ite.config.loader import get_data_dir
+from ite.utils.atomic_file import locked_file
 
 
 class CloudAuthError(RuntimeError):
@@ -279,21 +280,15 @@ def _load_cloud_session() -> CloudSession | None:
         if not refresh_token:
             _clear_local_cloud_session(path, api_url, client_id)
             return None
-        cached_access_token, access_expires_at = _cached_cloud_access_token(
-            api_url, client_id
-        )
-        if not cached_access_token:
-            cached_access_token = access_token
-            access_expires_at = float(data.get("access_expires_at") or 0)
-            if (access_expires_at - time.time()) > 30:
-                _CLOUD_ACCESS_TOKEN_CACHE[(api_url, client_id)] = (
-                    cached_access_token,
-                    access_expires_at,
-                )
+        access_expires_at = float(data.get("access_expires_at") or 0)
+        if not access_token:
+            access_token, access_expires_at = _cached_cloud_access_token(api_url, client_id)
+        elif (access_expires_at - time.time()) > 30:
+            _CLOUD_ACCESS_TOKEN_CACHE[(api_url, client_id)] = (access_token, access_expires_at)
         return CloudSession(
-            access_token=cached_access_token,
+            access_token=access_token,
             refresh_token=refresh_token,
-            access_expires_at=access_expires_at if cached_access_token else 0,
+            access_expires_at=access_expires_at if access_token else 0,
             api_url=api_url,
             client_id=client_id,
         )
@@ -469,7 +464,7 @@ def _decode_json_body(body: str) -> dict[str, Any]:
 def _refresh_cloud_session(
     session: CloudSession, *, rejected_access_token: str | None = None
 ) -> CloudSession | None:
-    with _CLOUD_SESSION_REFRESH_LOCK:
+    with _CLOUD_SESSION_REFRESH_LOCK, locked_file(_cloud_session_path()):
         refresh_source = session
         current = _load_cloud_session()
         if (
@@ -486,14 +481,10 @@ def _refresh_cloud_session(
             f"{refresh_source.api_url.rstrip('/')}/auth/refresh",
             {"refreshToken": refresh_source.refresh_token},
         )
-        if status != 200 or not payload.get("ok"):
-            # Server errors (5xx) when server is down/spinning up - raise connection error
-            if status >= 500:
-                raise CloudConnectionError(
-                    f"iTE Cloud API returned server error {status}"
-                )
-            # Auth errors (401/403) - session expired or revoked
+        if status in {401, 403}:
             return None
+        if status != 200 or not payload.get("ok"):
+            raise CloudConnectionError(f"iTE Cloud could not refresh the session (HTTP {status}).")
         refreshed = CloudSession(
             access_token=str(
                 payload.get("accessToken") or payload.get("access_token") or ""
@@ -571,6 +562,10 @@ def _verify_cloud_session(session: CloudSession) -> bool:
         )
         if status == 403:
             return True
+        if status == 401:
+            return _refresh_cloud_session(
+                session, rejected_access_token=session.access_token,
+            ) is not None
         return status == 200 and bool(payload.get("ok"))
     # Try to refresh
     try:
@@ -598,7 +593,7 @@ def check_cloud_session(session: CloudSession) -> str:
             if status == 403:
                 return CloudSessionState.VALID
             if status == 401:
-                refreshed = _refresh_cloud_session(session)
+                refreshed = _refresh_cloud_session(session, rejected_access_token=session.access_token)
                 if refreshed is not None:
                     return CloudSessionState.VALID
                 return CloudSessionState.INVALID
@@ -850,7 +845,7 @@ def get_bundled_models_result(config: Config) -> BundledModelsResult:
             access_token=session.access_token,
         )
         if status == 401:
-            refreshed = _refresh_cloud_session(session)
+            refreshed = _refresh_cloud_session(session, rejected_access_token=session.access_token)
             if refreshed is None:
                 invalid = CloudAuthStatus(
                     state=CloudSessionState.INVALID,

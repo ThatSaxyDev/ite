@@ -247,9 +247,10 @@ def test_reup_assignment_controls_at_narrow_width(tmp_path):
     from datetime import UTC, datetime
 
     from textual.app import App
-    from textual.widgets import DataTable, Input, Static
+    from textual.widgets import Input, OptionList, Static
 
     from ite.agent.subagent_runtime import SubagentRun
+    from ite.ui.reup import app as reup_app
     from ite.ui.reup.subagents import AgentsScreen
 
     config = Config(cwd=tmp_path, api_key="test")
@@ -261,15 +262,35 @@ def test_reup_assignment_controls_at_narrow_width(tmp_path):
         status="running", created_at=datetime.now(UTC).isoformat(), group_id="group-1",
     )
     runtime._runs[run.run_id] = run
+    verification = SubagentRun(
+        run_id="agent_002", subagent="verification_reviewer", goal="Check test coverage",
+        status="completed", created_at=run.created_at, group_id=run.group_id,
+        review_evidence_note="Received 1 of 2 exact diff pages.",
+    )
+    runtime._runs[verification.run_id] = verification
 
     class TestApp(App):
+        CSS_PATH = [Path(reup_app.__file__).parent / path for path in reup_app.ReupApp.CSS_PATH]
+
+        def compose(self):
+            yield Static("ParentConversation")
+
         def on_mount(self):
             self.push_screen(AgentsScreen(runtime))
 
     async def scenario():
-        async with TestApp().run_test(size=(58, 24)) as pilot:
+        async with TestApp().run_test(size=(58, 18)) as pilot:
             screen = pilot.app.screen
-            assert screen.query_one(DataTable).row_count == 1
+            assert screen.query_one(OptionList).option_count == 2
+            assert screen.styles.background.a < 1
+            assert "ParentConversation" in pilot.app.export_screenshot()
+            assert screen.query_one("#agent-scroll").region.height >= 3
+            assert screen.query_one("#agent-stop").region.y == screen.query_one("#agent-stop-group").region.y
+            await pilot.press("down")
+            assert screen.selected == verification.run_id
+            assert "Insufficient evidence" in str(screen.query_one("#agent-heading", Static).content)
+            await pilot.press("up")
+            assert screen.selected == run.run_id
             field = screen.query_one(Input)
             field.focus()
             await pilot.press("f", "o", "c", "u", "s", "enter")
@@ -414,5 +435,210 @@ def test_configured_sixteen_worker_ceiling_across_batches(tmp_path):
         finally:
             release.set()
             await runtime.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_reup_agents_stay_visible_when_the_feed_scrolls(tmp_path):
+    import asyncio
+    from datetime import UTC, datetime
+    from unittest.mock import AsyncMock, Mock, patch
+
+    from textual.containers import VerticalScroll
+
+    from ite.agent.agent import Agent
+    from ite.agent.subagent_runtime import SubagentRun
+    from ite.ui.reup.app import ReupApp
+    from ite.ui.reup.subagents import AgentsScreen, DelegationGroup, DelegationStatus
+
+    async def scenario():
+        config = Config(cwd=tmp_path, api_key="test")
+        app = ReupApp(config)
+        with (
+            patch.object(app, "_bootstrap_after_mount", AsyncMock()),
+            patch.object(app, "_refresh_session_tabs",
+                         Mock(side_effect=lambda: asyncio.create_task(asyncio.sleep(0)))),
+        ):
+            async with app.run_test(size=(58, 24)) as pilot:
+                app.agent = Agent(config)
+                runtime = app.agent.session.subagent_runtime
+                run = SubagentRun(
+                    run_id="agent_001", group_id="group-1", subagent="code_reviewer",
+                    goal="Review login changes", status="running",
+                    created_at=datetime.now(UTC).isoformat(), current_activity="Reading login.py.",
+                )
+                runtime._runs[run.run_id] = run
+                feed = app.query_one("#conversation", VerticalScroll)
+                group = DelegationGroup(runtime, run.group_id)
+                await feed.mount(group)
+                await app.add_assistant_card("iTE", "\n".join(["Parent activity"] * 30), css_class="assistant")
+                app._refresh_delegation_groups()
+                feed.scroll_end(animate=False)
+                await pilot.pause()
+
+                status = app.query_one(DelegationStatus)
+                assert status.display and status.region.y >= feed.region.bottom
+                assert "1 running" in status.render().plain
+                status.focus()
+                await pilot.press("enter")
+                assert isinstance(app.screen, AgentsScreen)
+                await pilot.press("escape")
+
+                run.status = "completed"
+                app._refresh_delegation_groups()
+                assert "1 finished" in status.render().plain
+                run.review_evidence_note = "Received 1 of 3 exact diff pages."
+                app._refresh_delegation_groups()
+                assert "1 insufficient evidence" in status.render().plain
+                assert "Insufficient evidence" in group.render().plain
+                assert "Received 1 of 3 exact diff pages." in group.render().plain
+
+    asyncio.run(scenario())
+
+
+def test_exact_commit_review_delivers_diff_and_labels_incomplete_evidence(tmp_path):
+    import asyncio
+
+    from ite.ui.reup.subagents import details, status_label
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    commit_fixture(repo)
+    (repo / "edit").write_text("committed review target\n")
+    (repo / "large.txt").write_text("a" * 22_000 + "end of second page\n")
+    git(repo, "add", "edit", "large.txt")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.test",
+        "commit", "-qm", "review target")
+    commit = git(repo, "rev-parse", "HEAD").decode().strip()
+    (repo / "edit").write_text("uncommitted user work\n")
+
+    config = Config(cwd=tmp_path, api_key="test")
+    registry = create_default_registry(config)
+    runtime = SubagentRuntime(config=config, session_id="commit-review", tool_registry=registry)
+    runtime._storage = tmp_path / "store"
+    batch = registry.get("spawn_subagents")
+    batch.set_runtime(runtime)
+
+    async def review(invocation, progress_callback=None, *, workspace, reviewer=False):
+        files = AssignmentFiles(config, workspace, reviewer=reviewer)
+        assert commit in invocation.params["goal"]
+        assert (workspace.root / "edit").read_text() == "committed review target\n"
+        page = await files.execute(ToolInvocation(
+            params={"action": "patch", "offsets": [0, 16000]}, cwd=workspace.root,
+        ))
+        assert "+committed review target" in page.output
+        assert "uncommitted user work" not in page.output
+        assert "end of second page" in page.output
+        assert "Full diff delivered" in page.output
+        return await files.execute(ToolInvocation(params={
+            "action": "review", "verdict": "approved", "content": "Reviewed the exact change.",
+        }, cwd=workspace.root))
+
+    async def missing_evidence(invocation, progress_callback=None, *, workspace, reviewer=False):
+        files = AssignmentFiles(config, workspace, reviewer=reviewer)
+        await files.execute(ToolInvocation(params={"action": "patch"}, cwd=workspace.root))
+        return await files.execute(ToolInvocation(
+            params={"action": "review", "verdict": "approved", "content": "Looks fine."},
+            cwd=workspace.root,
+        ))
+
+    async def scenario():
+        registry.get("subagent_code_reviewer")._execute_with_progress = review
+        registry.get("subagent_verification_reviewer")._execute_with_progress = missing_evidence
+        result = await batch.execute(ToolInvocation(params={"requests": [
+            {"subagent": "code_reviewer", "goal": "Review regressions",
+             "repository_path": "repo", "review_commit": "HEAD"},
+            {"subagent": "verification_reviewer", "goal": "Inspect test coverage",
+             "repository_path": "repo", "review_commit": commit[:9]},
+        ]}, cwd=tmp_path))
+        assert result.success
+        ids = [run["run_id"] for run in result.metadata["runs"]]
+        await runtime.wait(run_ids=ids, timeout_seconds=5, return_when="all_completed")
+        reviewed, incomplete = [runtime.get_run(run_id) for run_id in ids]
+        assert reviewed.review_commit == incomplete.review_commit == commit
+        assert reviewed.review["verdict"] == "approved"
+        assert incomplete.status == "completed"
+        assert incomplete.review["verdict"] == "insufficient_evidence"
+        assert status_label(incomplete) == "Insufficient evidence"
+        assert "Received 1 of 2 exact diff pages" in details(incomplete).plain
+        assert (repo / "edit").read_text() == "uncommitted user work\n"
+        await runtime.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_commit_review_prompt_from_parent_through_combined_answer(tmp_path, monkeypatch):
+    import asyncio
+
+    from ite.agent.agent import Agent
+    from ite.agent.events import AgentEventType
+    from ite.client.llm_client import LLMClient
+    from ite.client.response import StreamEvent, StreamEventType, TextDelta, ToolCall
+
+    repo = tmp_path / "ite"
+    repo.mkdir()
+    commit_fixture(repo)
+    commit = git(repo, "rev-parse", "HEAD").decode().strip()
+    prompt = (
+        "I’m about to ship the latest commit in ite/. Start two subagents in parallel. "
+        "Have one review the diff for regressions and the other independently check whether "
+        "the tests cover the changed behavior. Start both before doing your own review. "
+        "Combine their findings, distinguish confirmed issues from open questions, "
+        "and leave all files untouched."
+    )
+
+    async def infer(client, messages, **kwargs):
+        output = "\n".join(str(message.get("content", "")) for message in messages
+                           if message.get("role") == "tool")
+        checkout = client.config.cwd
+        call = None
+        if client.config.subagent_worker:
+            if "Review recorded." in output:
+                text = '{"summary":"Reviewed the exact commit.","findings":[],"actions":[]}'
+            elif "Full diff delivered." in output:
+                assert "+edit baseline" in output
+                call = ToolCall("verdict", "assignment_files", {
+                    "action": "review", "verdict": "changes_requested",
+                    "content": "The exact diff lacks a focused regression test.",
+                })
+            else:
+                assert git(checkout, "rev-parse", "HEAD").decode().strip() == commit
+                call = ToolCall("patch", "assignment_files", {"action": "patch", "offset": 0})
+        elif "completed_run_ids" in output:
+            assert output.count("changes_requested") >= 2
+            text = "Both reviewers inspected the exact commit. Add a focused regression test."
+        elif '"spawned": true' in output:
+            call = ToolCall("join", "wait_subagent", {
+                "run_ids": ["agent_001", "agent_002"], "timeout_seconds": 10,
+            })
+        else:
+            assert any(message.get("content") == prompt for message in messages)
+            call = ToolCall("review-batch", "spawn_subagents", {"requests": [
+                {"subagent": role, "goal": goal, "repository_path": "ite", "review_commit": "HEAD"}
+                for role, goal in (("code_reviewer", "Review the diff for regressions."),
+                                   ("verification_reviewer", "Check test coverage of the diff."))
+            ]})
+        if call:
+            yield StreamEvent(type=StreamEventType.TOOL_CALL_COMPLETE, tool_call=call)
+        else:
+            yield StreamEvent(type=StreamEventType.TEXT_DELTA, text_delta=TextDelta(text))
+        yield StreamEvent(type=StreamEventType.MESSAGE_COMPLETE)
+
+    monkeypatch.setattr(LLMClient, "chat_completion", infer)
+
+    async def scenario():
+        config = Config(cwd=tmp_path, api_key="test", model={"name": "test-model"})
+        async with Agent(config) as agent:
+            runtime = agent.session.subagent_runtime
+            runtime._storage = tmp_path / "store"
+            events = [event async for event in agent.run(prompt)]
+            final = [event.data["content"] for event in events
+                     if event.type == AgentEventType.TEXT_COMPLETE and event.data.get("final")]
+            assert final == ["Both reviewers inspected the exact commit. Add a focused regression test."]
+            runs = runtime.list_runs()
+            assert len(runs) == 2
+            assert {run.review_commit for run in runs} == {commit}
+            assert all(run.review["verdict"] == "changes_requested" for run in runs)
+        assert not git(repo, "status", "--porcelain")
 
     asyncio.run(scenario())

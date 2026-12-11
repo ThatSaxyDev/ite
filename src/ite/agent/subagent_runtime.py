@@ -17,17 +17,20 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from ite.agent.subagent_workspace import (
+    PATCH_PAGE_BYTES,
     AssignmentWorkspace,
     WriteOperation,
     applied_file_diffs,
     checked_path,
     checkout_identity,
+    commit_diff,
     contains,
     git,
     overlaps,
     refresh_workspace,
     relative_path,
     repository,
+    resolve_review_commit,
     revision,
 )
 from ite.config.config import Config
@@ -88,6 +91,8 @@ class SubagentRun:
     operations: list[WriteOperation] = field(default_factory=list)
     include_local: bool = False
     review_of: str | None = None
+    review_commit: str | None = None
+    review_evidence_note: str = ""
     instructions: list[dict[str, str]] = field(default_factory=list)
     proposal: dict[str, Any] | None = None
     review: dict[str, str] | None = None
@@ -297,6 +302,7 @@ class SubagentRuntime:
         operations: list[WriteOperation] | None = None,
         include_local: bool = False,
         review_of: str | None = None,
+        review_commit: str | None = None,
     ) -> tuple[SubagentRun, bool]:
         if self._closing or self.config.subagent_delegation == "off" or not self.can_delegate():
             raise ValueError("Delegation is unavailable in the current session mode.")
@@ -307,10 +313,12 @@ class SubagentRuntime:
         grants = sorted(set(operations or []))
         if bool(paths) != bool(grants):
             raise ValueError("Provide both write paths and permitted CRUD operations.")
-        if (paths or reads or repository_path or review_of) and self.config.allowed_tools is not None:
+        if (paths or reads or repository_path or review_of or review_commit) and self.config.allowed_tools is not None:
             raise ValueError("Scoped implementation and review need the session's standard tools.")
-        if paths and (review_of or subagent != "implementer"):
+        if paths and (review_of or review_commit or subagent != "implementer"):
             raise ValueError("Use the implementer profile for scoped writes.")
+        if review_commit and (review_of or subagent not in {"code_reviewer", "verification_reviewer"}):
+            raise ValueError("Use a review profile and choose either a commit or a proposal.")
         if subagent == "implementer" and not paths:
             raise ValueError("Implementers require scoped write paths and permitted operations.")
         reviewed = self.get_run(review_of) if review_of else None
@@ -324,17 +332,20 @@ class SubagentRuntime:
             repo = reviewed.repository
             if repository_path and str(repository(self.config.cwd, repository_path)) != repo:
                 raise ValueError("A review must use the proposal's repository.")
-        elif paths or reads or repository_path:
+        elif paths or reads or repository_path or review_commit:
             repo = str(repository(self.config.cwd, repository_path))
         else:
             repo = None
+        if review_commit and repo:
+            review_commit = resolve_review_commit(Path(repo), review_commit)
         if request_id:
             prior = next((existing for existing in self.list_runs() if existing.request_id == request_id), None)
             if prior is not None:
                 if (
                     prior.subagent != subagent or prior.goal != goal or prior.context != context
                     or prior.repository != repo or prior.write_paths != paths or prior.read_paths != reads
-                    or prior.operations != grants or prior.review_of != review_of or prior.include_local != include_local
+                    or prior.operations != grants or prior.review_of != review_of
+                    or prior.review_commit != review_commit or prior.include_local != include_local
                 ):
                     raise ValueError("That request ID already belongs to a different assignment.")
                 return prior, True
@@ -358,6 +369,7 @@ class SubagentRuntime:
                 self._goal_key(existing.goal) != goal_key or existing.context != context
                 or existing.repository != repo or existing.write_paths != paths or existing.read_paths != reads
                 or existing.operations != grants or existing.review_of != review_of
+                or existing.review_commit != review_commit
                 or existing.include_local != include_local
             ):
                 continue
@@ -395,6 +407,7 @@ class SubagentRuntime:
             operations=grants,
             include_local=include_local,
             review_of=review_of,
+            review_commit=review_commit,
         )
         self._runs[run_id] = run
         self._increment_metric(subagent, "spawn_requests")
@@ -595,12 +608,24 @@ class SubagentRuntime:
                     goal += (workspace.review_patch or b"").decode(errors="replace")[:18000]
                     goal += "\nUse assignment_files action=patch with offsets to inspect the full diff."
 
+                if run.review_commit and workspace is not None:
+                    goal += (
+                        f"\nThe exact review commit is {run.review_commit}. The files in this "
+                        "checkout are pinned to that commit. Use assignment_files action=patch "
+                        "to read the full diff. Start with offset=0 and batch up to four of the "
+                        "remaining offsets per call until the tool reports Full diff delivered. "
+                        "Ground the review in those changes. Read individual source files only "
+                        "to resolve a concrete finding or coverage question. Then record a verdict "
+                        "with action=review. Use insufficient_evidence if the available evidence "
+                        "cannot answer the brief."
+                    )
+
                 params = inspect.signature(tool._execute_with_progress).parameters
                 worker_options: dict[str, Any] = {}
                 if "take_instructions" in params:
                     worker_options["take_instructions"] = lambda: self._take_instructions(run)
                 if workspace and "workspace" in params:
-                    worker_options.update(workspace=workspace, reviewer=bool(run.review_of))
+                    worker_options.update(workspace=workspace, reviewer=bool(run.review_of or run.review_commit))
                 if "can_write" in params:
                     worker_options["can_write"] = self.can_delegate
                 result = await tool._execute_with_progress(
@@ -617,6 +642,8 @@ class SubagentRuntime:
                     self._capture_proposal(run, workspace, partial=not result.success)
                 if workspace and run.review_of and result.success and workspace.verdict:
                     self._record_review(run, workspace)
+                if workspace and run.review_commit and result.success:
+                    self._record_commit_review(run, workspace)
                 self._apply_result(run, result, started_at=started_at)
             except asyncio.CancelledError:
                 if workspace and run.operations:
@@ -759,6 +786,14 @@ class SubagentRuntime:
             workspace.review_revision = proposal["revision"]
             workspace.read_scopes = sorted(set(run.read_paths + proposal["paths"])) if run.read_paths else ["."]
             return workspace
+        if run.review_commit:
+            patch = commit_diff(repo, run.review_commit)
+            workspace = AssignmentWorkspace.open(
+                repo, self._session_storage(), [], [], base=run.review_commit,
+            )
+            workspace.review_patch = patch
+            workspace.read_scopes = run.read_paths or ["."]
+            return workspace
         if not run.operations:
             return AssignmentWorkspace(repo, repo, "", [], [], "", read_scopes=run.read_paths or ["."],
                                        managed=False)
@@ -791,11 +826,31 @@ class SubagentRuntime:
         except (OSError, ValueError, subprocess.SubprocessError):
             self._set_activity(run, "Partial changes are available in the managed worktree.")
 
+    @staticmethod
+    def _record_commit_review(run: SubagentRun, workspace: AssignmentWorkspace) -> None:
+        total = len(workspace.review_patch or b"")
+        expected = set(range(0, max(total, 1), PATCH_PAGE_BYTES))
+        if not expected.issubset(workspace.patch_pages):
+            run.review_evidence_note = (
+                f"Received {len(workspace.patch_pages)} of {len(expected)} exact diff pages."
+            )
+        elif workspace.verdict == "insufficient_evidence":
+            run.review_evidence_note = workspace.review_notes
+        elif workspace.verdict is None:
+            run.review_evidence_note = "The worker read the diff but finished without a review verdict."
+        run.review = {
+            "commit": run.review_commit or "",
+            "verdict": "insufficient_evidence" if run.review_evidence_note else workspace.verdict or "",
+            "notes": workspace.review_notes,
+        }
+
     def _record_review(self, run: SubagentRun, workspace: AssignmentWorkspace) -> None:
         source = self._runs[run.review_of or ""]
         if self._proposal_status(source) not in {"pending", "approved", "partial"} or source.proposal is None:
             return
         verdict = workspace.verdict or "changes_requested"
+        if verdict == "insufficient_evidence":
+            run.review_evidence_note = workspace.review_notes
         run.review = {
             "proposal_revision": workspace.review_revision or "",
             "verdict": verdict,
@@ -1033,7 +1088,7 @@ class SubagentRuntime:
                 "title": run.goal[:160], "status": run.status,
                 "activity": (run.queue_reason or run.current_activity or run.error or "")[:280],
                 "summary": run.summary[:1500], "proposal_status": self._proposal_status(run),
-                "tokens": run.used_tokens,
+                "tokens": run.used_tokens, "review_evidence_note": run.review_evidence_note,
             }
             for run in self.list_runs()[-50:]
         ]
@@ -1047,6 +1102,7 @@ class SubagentRuntime:
                 "id": run.run_id, "status": run.status, "summary": (run.summary or run.error or "")[:1500],
                 "findings": [item[:300] for item in run.findings[:5]], "review": run.review,
                 "proposal": run.proposal, "evidence": run.inspected_files[:20],
+                "review_evidence_note": run.review_evidence_note,
             })
             if len(results) == 4:
                 break

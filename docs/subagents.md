@@ -15,6 +15,8 @@ Open `/agents` to see the current chat's work. Reup shows live groups in the con
 
 Stopping preserves saved findings and changes. Ask the main agent to retry an interrupted assignment.
 
+For a commit review, iTE pins the exact commit and gives reviewers its diff and matching source tree. **Insufficient evidence** marks a worker that finished without reading the full diff, recording a verdict, or obtaining enough evidence for its conclusion.
+
 ## Delegated implementation
 
 An Implementer can create, read, update, rename, or delete files within its grant in an isolated Git worktree. Its patch goes to an independent Reviewer, and the main agent applies the approved revision through the session's permission flow. The apply result enters the normal change history and leaves existing staged work staged. If relevant destination files have changed, the main agent can refresh a mergeable proposal and send the new revision for review. Conflicts remain visible for resolution.

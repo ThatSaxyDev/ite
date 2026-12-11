@@ -406,12 +406,16 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
     on_update_required_exit_pressed = CloudMixin.on_update_required_exit_pressed
 
     def _refresh_delegation_groups(self) -> None:
-        from ite.ui.reup.subagents import DelegationGroup
+        from ite.ui.reup.subagents import DelegationGroup, DelegationStatus
 
         for group in self.query(DelegationGroup):
             group.refresh_group()
         server = self._remote_server
         session = self.agent.session if self.agent else None
+        status = next(iter(self.query(DelegationStatus)), None)
+        if status is not None:
+            runtime = getattr(session, "subagent_runtime", None)
+            status.sync(runtime)
         if server and server.is_running and session:
             state = (session.session_id, session.subagent_runtime.live_state())
             if state != getattr(self, "_last_delegation_state", None):
@@ -523,6 +527,7 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
         self._bundled_access_denied: bool = False
         self._account_plan_is_pro: bool | None = None
         self._account_plan_unavailable: bool = False
+        self._cloud_reauth_required: bool = False
         self._cloud_user_email: str | None = None
         self._cloud_user_name: str | None = None
         self._cloud_user_image: str | None = None
@@ -666,6 +671,8 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
         super()._handle_exception(error)
 
     def compose(self) -> ComposeResult:
+        from ite.ui.reup.subagents import DelegationStatus
+
         yield Header(show_clock=True)
         with Vertical(id="shell"):
             with Horizontal(id="topbar"):
@@ -782,6 +789,7 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
                         with Horizontal(id="aside-panel-header"):
                             yield Static("Aside", id="aside-panel-title")
                         yield VerticalScroll(id="aside-panel-body")
+            yield DelegationStatus()
             with Horizontal(id="composer"):
                 with Container(id="prompt-container"):
                     with Horizontal(id="prompt-row"):

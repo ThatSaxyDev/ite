@@ -426,6 +426,28 @@ class SubagentTool(Tool):
         path = SubagentTool._short_target_path(arguments.get("path"))
         pattern = str(arguments.get("pattern") or "").strip()
 
+        if tool_name == "assignment_files":
+            action = str(arguments.get("action") or "")
+            if action == "patch":
+                from ite.agent.subagent_workspace import PATCH_PAGE_BYTES
+
+                offsets = arguments.get("offsets")
+                if isinstance(offsets, list) and len(offsets) > 1:
+                    return f"Reading {len(offsets)} diff pages."
+                offset = offsets[0] if isinstance(offsets, list) and offsets else arguments.get("offset", 0)
+                if isinstance(offset, int) and offset >= 0:
+                    return f"Reading the diff, page {offset // PATCH_PAGE_BYTES + 1}."
+                return "Reading the diff."
+            if action == "review":
+                return "Recording the review verdict."
+            if action == "rename":
+                destination = SubagentTool._short_target_path(arguments.get("destination"))
+                return f"Renaming {path} to {destination}."
+            verb = {
+                "list": "Looking in", "read": "Reading", "create": "Creating",
+                "update": "Editing", "delete": "Removing",
+            }.get(action)
+            return f"{verb} {path or 'workspace files'}." if verb else "Inspecting assigned files."
         if tool_name == "read_file":
             if path:
                 return f"Reading {path}."
@@ -544,9 +566,14 @@ MANDATORY DIRECTIVE FOR INITIALIZATION:
         config_dict["mcp_servers"] = {}
         config_dict["hooks_enabled"] = False
         if workspace is not None:
+            from ite.agent.subagent_workspace import PATCH_PAGE_BYTES
+
             config_dict["cwd"] = str(workspace.root)
             config_dict["project_roots"] = [str(workspace.root)]
             config_dict["allowed_tools"] = ["assignment_files"]
+            if workspace.review_patch is not None:
+                patch_pages = (len(workspace.review_patch) + PATCH_PAGE_BYTES - 1) // PATCH_PAGE_BYTES
+                config_dict["max_turns"] = max(config_dict["max_turns"], min(80, patch_pages + 8))
             # The session authorizes the assignment's grant before creating the worker.
             # The private file tool independently validates every operation and path.
             config_dict["permissions"] = "automatic"

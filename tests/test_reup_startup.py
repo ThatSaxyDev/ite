@@ -396,6 +396,7 @@ class ReupStartupTests(unittest.TestCase):
             conversation = SimpleNamespace(remove_children=AsyncMock())
 
             with (
+                patch.object(app, "_cloud_status_request", AsyncMock(return_value=CloudAuthStatus(state=CloudSessionState.SIGNED_OUT))),
                 patch.object(app, "_set_signed_out_state"),
                 patch.object(app, "ensure_agent", AsyncMock()) as ensure_agent,
                 patch.object(app, "_open_setup_modal", AsyncMock()) as open_setup_modal,
@@ -796,7 +797,7 @@ class ReupStartupTests(unittest.TestCase):
 
         app._account_plan_unavailable = True
         unavailable_badge = app._plan_badge_renderable()
-        self.assertIn("Offline", unavailable_badge.plain)
+        self.assertIn("Plan unavailable", unavailable_badge.plain)
         self.assertIn(
             f"on {app._render_styles()['surface']}",
             str(unavailable_badge.style),
@@ -1915,6 +1916,7 @@ class ReupStartupTests(unittest.TestCase):
             conversation = SimpleNamespace(remove_children=AsyncMock())
 
             with (
+                patch.object(app, "_cloud_status_request", AsyncMock(return_value=CloudAuthStatus(state=CloudSessionState.SIGNED_OUT))),
                 patch.object(app, "_set_signed_out_state"),
                 patch.object(app, "_set_onboarding_state") as set_onboarding_state,
                 patch.object(app, "ensure_agent", AsyncMock()) as ensure_agent,

@@ -698,9 +698,12 @@ class ThreadsMixin:
 
     def _plan_badge_renderable(self) -> Text:
         styles = self._render_styles()
+        if self._cloud_reauth_required:
+            return Text(" Sign in again ", style=f"bold {styles['warning']}", no_wrap=True)
         if self._account_plan_unavailable:
+            label = "Offline" if self._cloud_network_was_unreachable else "Plan unavailable"
             return Text(
-                " Offline ",
+                f" {label} ",
                 style=f"bold {styles['muted']} on {styles['surface']}",
                 no_wrap=True,
             )
@@ -734,6 +737,7 @@ class ThreadsMixin:
 
 
     def _set_local_account_plan_state(self, *, refresh: bool = True) -> None:
+        self._cloud_reauth_required = False
         self._bundled_models_cache = []
         self._usage_summary_cache = None
         self._usage_remaining_percent = None

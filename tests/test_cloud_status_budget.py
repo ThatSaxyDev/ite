@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from urllib.error import URLError
 
 from textual.widgets import Static, TextArea
@@ -28,6 +28,40 @@ from ite.ui.reup.app import ReupApp
 
 
 class CloudStatusBudgetTests(unittest.IsolatedAsyncioTestCase):
+    async def test_expired_cloud_sign_in_reopens_login_and_preserves_chat(self):
+        with TemporaryDirectory() as directory:
+            app = ReupApp(Config(cwd=Path(directory)))
+            expired = CloudAuthStatus(state=CloudSessionState.INVALID, session=SimpleNamespace())
+            plan = CloudEntitlementsResult(entitlements={}, auth=expired, metadata_available=False)
+
+            async def status_request(key, *_args, **_kwargs):
+                return plan if key == "plan" else expired
+
+            with (
+                patch.object(app, "_bootstrap_after_mount", AsyncMock()),
+                patch.object(app, "_cloud_status_request", side_effect=status_request),
+                patch.object(app, "_prefetch_cloud_caches"),
+                patch.object(app, "ensure_agent", AsyncMock()),
+                patch.object(app, "post_notice"),
+                patch.object(app, "_queue_session_tabs_refresh"),
+                patch("ite.ui.reup._cloud.ensure_cloud_auth") as sign_in,
+            ):
+                async with app.run_test(size=(80, 27)):
+                    app._cloud_bootstrap_busy = False
+                    app._set_startup_state(False)
+                    await app.add_user_message("My existing chat")
+                    await app._refresh_account_plan_badge()
+                    self.assertIn("Sign in again", app._plan_badge_renderable().plain)
+                    self.assertFalse(app._cloud_signed_out)
+                    self.assertFalse(app._should_probe_cloud_network_recovery())
+                    await app._post_no_model_selected_guidance()
+                    feed = app.query_one("#conversation")
+                    existing = tuple(feed.children)
+                    await app._run_cloud_login_flow()
+                    sign_in.assert_called_once_with(None, app.config)
+                    self.assertFalse(app._cloud_reauth_required)
+                    self.assertEqual(tuple(feed.children), existing)
+
     async def test_cancellation_prevents_worker_from_starting_another_http_request(self):
         started = threading.Event()
         release = threading.Event()

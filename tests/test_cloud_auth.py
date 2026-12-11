@@ -484,12 +484,13 @@ class CloudAuthTests(unittest.TestCase):
         with (
             patch("ite.cloud.auth._load_cloud_session", return_value=self.session),
             patch("ite.cloud.auth._get_json", return_value=(401, {"ok": False})),
-            patch("ite.cloud.auth._post_json", return_value=(200, refresh_payload)),
+            patch("ite.cloud.auth._post_json", return_value=(200, refresh_payload)) as refresh,
             patch("ite.cloud.auth._save_cloud_session"),
         ):
             status = get_cloud_auth_status(self.config)
 
         self.assertEqual(status.state, CloudSessionState.VALID)
+        refresh.assert_called_once()
 
     def test_cloud_auth_status_treats_forbidden_me_as_signed_in(self) -> None:
         with (
@@ -537,13 +538,7 @@ class CloudAuthTests(unittest.TestCase):
         self.assertEqual(saved_session.refresh_token, "stored-refresh")
 
     def test_refresh_reuses_newer_session_after_concurrent_rotation(self) -> None:
-        stale = CloudSession(
-            access_token="",
-            refresh_token="old-refresh",
-            access_expires_at=0,
-            api_url="http://127.0.0.1:4000",
-            client_id="test-device",
-        )
+        stale = self.session
         current = CloudSession(
             access_token="new-access",
             refresh_token="new-refresh",
@@ -551,14 +546,20 @@ class CloudAuthTests(unittest.TestCase):
             api_url="http://127.0.0.1:4000",
             client_id="test-device",
         )
+        path = self.base_path / "cloud_session.json"
+        path.write_text(json.dumps(current.to_dict()), encoding="utf-8")
+        _CLOUD_ACCESS_TOKEN_CACHE[(stale.api_url, stale.client_id)] = (
+            stale.access_token,
+            stale.access_expires_at,
+        )
 
         with (
-            patch("ite.cloud.auth._load_cloud_session", return_value=current),
+            patch("ite.cloud.auth._cloud_session_path", return_value=path),
             patch("ite.cloud.auth._post_json") as post_json,
         ):
-            refreshed = _refresh_cloud_session(stale)
+            refreshed = _refresh_cloud_session(stale, rejected_access_token=stale.access_token)
 
-        self.assertIs(refreshed, current)
+        self.assertEqual(refreshed, current)
         post_json.assert_not_called()
 
     def test_post_json_handles_non_json_http_error_body(self) -> None:

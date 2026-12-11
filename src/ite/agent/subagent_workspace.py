@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import subprocess
 import tempfile
 from collections.abc import Callable
@@ -89,6 +90,7 @@ class AssignmentWorkspace:
     verdict: str | None = None
     review_notes: str = ""
     review_patch: bytes | None = None
+    patch_pages: set[int] = field(default_factory=set)
     review_revision: str | None = None
     read_scopes: list[str] = field(default_factory=lambda: ["."])
     managed: bool = True
@@ -170,6 +172,27 @@ class AssignmentWorkspace:
         return patch, [os.fsdecode(name) for name in paths.split(b"\0") if name]
 
 
+PATCH_PAGE_BYTES = 16_000
+
+
+def resolve_review_commit(repo: Path, reference: str) -> str:
+    if reference != "HEAD" and not re.fullmatch(r"[0-9a-fA-F]{7,64}", reference):
+        raise ValueError("Provide HEAD or a commit ID for review.")
+    return git(repo, "rev-parse", "--verify", f"{reference}^{{commit}}").decode().strip()
+
+
+def commit_diff(repo: Path, commit: str) -> bytes:
+    parent_info = git(repo, "rev-list", "--parents", "-n", "1", commit).decode().split()
+    options = ("--binary", "--no-ext-diff", "--no-textconv", "--no-color")
+    if len(parent_info) > 1:
+        patch = git(repo, "diff", *options, parent_info[1], commit, "--")
+    else:
+        patch = git(repo, "show", "--format=", "--root", *options, commit, "--")
+    if len(patch) > MAX_PATCH_BYTES:
+        raise ValueError("The exact commit diff exceeds the review size limit.")
+    return patch
+
+
 def checkout_identity(repo: Path) -> str:
     try:
         return git(repo, "symbolic-ref", "HEAD").decode().strip()
@@ -186,15 +209,16 @@ class FileRequest(BaseModel):
     path: str = "."
     destination: str | None = None
     content: str | None = None
-    verdict: Literal["approved", "changes_requested"] | None = None
+    verdict: Literal["approved", "changes_requested", "insufficient_evidence"] | None = None
     offset: int = Field(0, ge=0)
+    offsets: list[int] = Field(default_factory=list, max_length=4)
 
 
 class AssignmentFiles(Tool):
     name = "assignment_files"
     description = ("List or read assigned files. For implementation, create/update entire "
                    "UTF-8 files, delete files, or rename them. Reviewers submit a review "
-                   "using action=review, verdict, and content with evidence. Use action=patch with a byte offset to inspect the exact diff.")
+                   "using action=review, verdict, and content with evidence. Use action=patch with an offset or up to four offsets to inspect the exact diff.")
     schema = FileRequest
 
     def __init__(
@@ -226,17 +250,40 @@ class AssignmentFiles(Tool):
         except (OSError, ValueError) as error:
             return ToolResult.error_result(str(error))
 
+    @staticmethod
+    def _patch_page(patch: bytes, offset: int) -> str:
+        total = len(patch)
+        end = min(offset + PATCH_PAGE_BYTES, total)
+        # Assign split UTF-8 characters to the page where they start.
+        start_byte, end_byte = offset, end
+        while start_byte < total and patch[start_byte] & 0xC0 == 0x80:
+            start_byte += 1
+        while end_byte < total and patch[end_byte] & 0xC0 == 0x80:
+            end_byte += 1
+        excerpt = patch[start_byte:end_byte].decode(errors="replace")
+        next_page = f"Next offset: {end}" if end < total else "End of diff"
+        return f"Patch bytes {offset}–{end} of {total}. {next_page}.\n{excerpt}"
+
     def _execute(self, request: FileRequest) -> ToolResult:
         work = self.workspace
         action = request.action
         if action == "patch":
             if not self.reviewer or work.review_patch is None:
                 raise ValueError("This assignment has no review patch.")
-            end = min(request.offset + 16000, len(work.review_patch))
-            excerpt = work.review_patch[request.offset:end].decode(errors="replace")
-            return ToolResult.success_result(
-                f"Patch bytes {request.offset}–{end} of {len(work.review_patch)}\n{excerpt}"
+            total = len(work.review_patch)
+            offsets = sorted(set(request.offsets or [request.offset]))
+            if any(offset < 0 or offset % PATCH_PAGE_BYTES or (offset != 0 and offset >= total)
+                   for offset in offsets):
+                raise ValueError("Use offsets listed by the exact diff.")
+            pages = [self._patch_page(work.review_patch, offset) for offset in offsets]
+            work.patch_pages.update(offsets)
+            missing = [offset for offset in range(0, max(1, total), PATCH_PAGE_BYTES)
+                       if offset not in work.patch_pages]
+            progress = (
+                "Still needed, next offsets: " + ", ".join(map(str, missing[:4]))
+                if missing else "Full diff delivered."
             )
+            return ToolResult.success_result(progress + "\n\n" + "\n\n".join(pages))
         if action == "review":
             if not self.reviewer or not request.verdict or not (request.content or "").strip():
                 raise ValueError("Only the assigned reviewer can record a verdict with evidence.")

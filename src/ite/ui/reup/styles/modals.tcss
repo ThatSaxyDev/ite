@@ -31,6 +31,185 @@ VoiceSetupModal {
     background: $background-darken-1 62%;
 }
 
+AgentsScreen {
+    align: center middle;
+    background: $background-darken-1 42%;
+}
+
+AgentsScreen #agents-dialog {
+    width: 92;
+    max-width: 92%;
+    height: 22;
+    max-height: 80%;
+    padding: 0 1;
+    overflow: hidden;
+}
+
+AgentsScreen #agents-header {
+    height: 2;
+    align-vertical: middle;
+    border-bottom: solid $border;
+}
+
+AgentsScreen .modal-title {
+    width: auto;
+    height: 1;
+    margin: 0 2 0 0;
+    color: $text-primary;
+    text-style: bold;
+}
+
+AgentsScreen #agents-overview {
+    width: 1fr;
+    height: 1;
+    color: $foreground-muted;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+AgentsScreen #agent-feedback {
+    display: none;
+    height: 1;
+    color: $foreground-muted;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+AgentsScreen #agents-body {
+    height: 1fr;
+    margin: 1 0;
+}
+
+AgentsScreen #agent-runs {
+    width: 25;
+    height: auto;
+    max-height: 100%;
+    margin-right: 2;
+    background: $surface-darken-1;
+    background-tint: transparent;
+}
+
+AgentsScreen #agent-runs > .option-list--option {
+    padding: 0 1;
+}
+
+AgentsScreen #agent-runs > .option-list--option-hover {
+    background: $surface;
+}
+
+AgentsScreen #agent-runs > .option-list--option-highlighted,
+AgentsScreen #agent-runs:focus > .option-list--option-highlighted {
+    background: $panel;
+    color: $foreground;
+    text-style: none;
+}
+
+AgentsScreen #agent-runs:focus > .option-list--option-highlighted {
+    background: $panel-lighten-1;
+}
+
+AgentsScreen #agent-inspector {
+    width: 1fr;
+    height: 100%;
+}
+
+AgentsScreen #agent-heading {
+    height: 1;
+    margin-bottom: 1;
+    color: $text-primary;
+}
+
+AgentsScreen > .agents-dim {
+    color: $foreground-muted;
+}
+
+AgentsScreen > .agents-warning {
+    color: $text-warning;
+}
+
+AgentsScreen #agent-scroll {
+    height: 1fr;
+}
+
+AgentsScreen #agent-detail {
+    height: auto;
+    padding-right: 1;
+}
+
+AgentsScreen #agent-instruction {
+    height: 1;
+    margin-bottom: 1;
+    padding: 0 1;
+    border: none;
+    background: $surface-darken-1;
+}
+
+AgentsScreen #agent-instruction:focus {
+    background: $panel;
+}
+
+AgentsScreen #agents-actions {
+    height: 1;
+    align-horizontal: right;
+}
+
+AgentsScreen Button {
+    width: auto;
+    min-width: 0;
+    height: 1;
+    padding: 0 1;
+    border: none;
+    background: transparent;
+    color: $foreground-muted;
+    text-style: none;
+}
+
+AgentsScreen #agent-patch {
+    color: $text-primary;
+}
+
+AgentsScreen #agent-stop:hover,
+AgentsScreen #agent-stop:focus,
+AgentsScreen #agent-stop-group:hover,
+AgentsScreen #agent-stop-group:focus {
+    color: $text-warning;
+}
+
+AgentsScreen Button:hover,
+AgentsScreen Button:focus {
+    background: $panel;
+    color: $foreground;
+}
+
+AgentsScreen.agents-compact #agents-body {
+    layout: vertical;
+}
+
+AgentsScreen.agents-compact #agent-runs {
+    width: 100%;
+    height: auto;
+    max-height: 3;
+    margin: 0 0 1 0;
+}
+
+AgentsScreen.agents-compact #agent-inspector {
+    width: 100%;
+    height: 1fr;
+}
+
+AgentsScreen.agents-short #agents-body {
+    margin: 0 0 1 0;
+}
+
+AgentsScreen.agents-short #agent-runs {
+    margin-bottom: 0;
+}
+
+AgentsScreen.agents-short #agent-heading,
+AgentsScreen.agents-short #agent-instruction {
+    margin-bottom: 0;
+}
+
 ConfirmModal .confirm-modal {
     width: 76;
     height: 12;

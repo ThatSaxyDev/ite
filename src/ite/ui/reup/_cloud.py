@@ -296,6 +296,9 @@ class CloudMixin:
         state = str(getattr(auth, "state", "") or "")
         message = str(getattr(auth, "message", "") or "").strip()
         if state == CloudSessionState.VALID:
+            if self._cloud_reauth_required:
+                self._cloud_reauth_required = False
+                self.refresh_header()
             if self._cloud_signed_out:
                 self._set_signed_out_state(False)
             return True
@@ -327,21 +330,29 @@ class CloudMixin:
                     is_error=True,
                 )
             return False
-        stored_session = getattr(auth, "session", None)
-        if state in {CloudSessionState.SIGNED_OUT, CloudSessionState.INVALID}:
-            if state == CloudSessionState.INVALID and stored_session is None:
-                clear_cloud_auth(revoke_remote=False)
+        if state == CloudSessionState.INVALID:
+            if not self._cloud_auth_busy:
+                changed = not self._cloud_reauth_required
+                self._cloud_reauth_required = True
+                self._cloud_bootstrap_busy = False
+                self._bundled_models_cache = []
+                self._usage_summary_cache = None
+                self._usage_remaining_percent = None
+                self._account_plan_is_pro = None
+                self._account_plan_unavailable = False
+                self._cloud_network_was_unreachable = False
+                self._cloud_network_unreachable_probe_count = 0
+                if changed:
+                    self.refresh_header()
+            if interactive:
+                self.post_system(context, "Your cloud sign-in expired. Run `/login` to reconnect.", is_error=True)
+            return False
+        if state == CloudSessionState.SIGNED_OUT:
             self._cloud_bootstrap_busy = False
-            if stored_session is not None:
-                self._set_signed_out_state(False)
-            else:
+            if getattr(auth, "session", None) is None:
                 self._set_signed_out_state(True)
             if interactive:
-                self.post_system(
-                    context,
-                    message or "Sign in with `/login` to continue.",
-                    is_error=True,
-                )
+                self.post_system(context, "Sign in with `/login` to continue.", is_error=True)
             return False
         if interactive:
             self.post_system(
@@ -507,12 +518,16 @@ class CloudMixin:
             self._set_account_plan_badge_state(False)
             self._set_cloud_user_profile(result.user)
             return
+        if state == CloudSessionState.INVALID:
+            self._apply_cloud_auth_status(result.auth)
+            return
         if state == CloudSessionState.NETWORK_ERROR:
             self._handle_cloud_network_unreachable(immediate=True)
             return
         if not result.auth.is_valid:
             self._set_account_plan_badge_state(None, unavailable=True)
             return
+        self._apply_cloud_auth_status(result.auth)
         if not getattr(result, "metadata_available", True):
             # A valid bearer token alone does not establish a Free plan. The
             # account metadata request may have failed after authentication.
@@ -577,7 +592,7 @@ class CloudMixin:
 
 
     def _should_probe_cloud_network_recovery(self) -> bool:
-        if not self.config.cloud_auth_enabled:
+        if not self.config.cloud_auth_enabled or self._cloud_reauth_required:
             return False
         if self._cloud_auth_busy or self._cloud_bootstrap_busy:
             return False
@@ -659,10 +674,13 @@ class CloudMixin:
             < CLOUD_NETWORK_OFFLINE_FAILURE_THRESHOLD
         ):
             return
+        was_offline = self._cloud_network_was_unreachable
         self._cloud_network_was_unreachable = True
         was_unavailable = self._account_plan_unavailable
         self._set_account_plan_badge_state(None, unavailable=True)
-        if not was_unavailable:
+        if not was_offline:
+            if was_unavailable:
+                self.refresh_header()
             self.post_notice(
                 "iTE Cloud",
                 "Offline. Cloud features will reconnect automatically.",
@@ -924,6 +942,7 @@ class CloudMixin:
         was_enabled = self._cloud_signed_out
         self._cloud_signed_out = enabled
         if enabled:
+            self._cloud_reauth_required = False
             if not was_enabled:
                 self._cloud_signed_out_status_message = ""
             self._onboarding_active = False
@@ -1211,7 +1230,13 @@ class CloudMixin:
     async def _run_cloud_login_flow(self) -> None:
         if self._cloud_auth_busy:
             return
-        auth = await self._cloud_status_request("auth", get_cloud_auth_status, self.config)
+        try:
+            auth = await self._cloud_status_request("auth", get_cloud_auth_status, self.config)
+        except (TimeoutError, CloudConnectionError):
+            self.post_system(
+                "iTE Cloud", "Could not reach iTE Cloud. Run `/login` to retry.", is_error=True,
+            )
+            return
         auth_state = auth.state if auth else CloudSessionState.SIGNED_OUT
         if auth_state == CloudSessionState.VALID:
             self._apply_cloud_auth_status(auth)
@@ -1232,16 +1257,11 @@ class CloudMixin:
                 interactive=True,
             )
             return
+        if self._cloud_auth_busy:
+            return
         if auth_state == CloudSessionState.INVALID:
-            stored_session = getattr(auth, "session", None)
-            if stored_session is not None:
-                self._apply_cloud_auth_status(
-                    auth,
-                    context="iTE Cloud",
-                    interactive=True,
-                )
-                return
-            clear_cloud_auth(revoke_remote=False)
+            self._apply_cloud_auth_status(auth)
+        recovering = self._cloud_reauth_required
         if auth_state == CloudSessionState.SIGNED_OUT:
             stored_session = getattr(auth, "session", None)
             if stored_session is not None:
@@ -1255,11 +1275,17 @@ class CloudMixin:
             self.config.cloud_auth_enabled = True
             save_cloud_settings(enabled=True)
         self._cloud_auth_busy = True
-        self._set_signed_out_state(True)
+        if recovering:
+            self.post_notice("iTE Cloud", "Complete sign-in in your browser.")
+        else:
+            self._set_signed_out_state(True)
         try:
             await asyncio.to_thread(ensure_cloud_auth, None, self.config)
         except CloudConnectionError as exc:
             self._cloud_auth_busy = False
+            if recovering:
+                self.post_system("iTE Cloud", "Could not reach iTE Cloud. Run `/login` to retry.", is_error=True)
+                return
             self._set_signed_out_state(True)
             self._cloud_network_watch_enabled = True
             self._cloud_network_was_unreachable = True
@@ -1274,6 +1300,9 @@ class CloudMixin:
             return
         except CloudAuthError as exc:
             self._cloud_auth_busy = False
+            if recovering:
+                self.post_system("iTE Cloud", f"Sign-in failed: {exc}. Run `/login` to retry.", is_error=True)
+                return
             self._set_signed_out_state(True)
             self._cloud_network_watch_enabled = False
             self._cloud_signed_out_status_message = f"Sign-in failed: {exc}"
@@ -1287,8 +1316,14 @@ class CloudMixin:
             return
 
         self._cloud_auth_busy = False
+        self._cloud_reauth_required = False
         self._set_signed_out_state(False)
         self._prefetch_cloud_caches()
+        if recovering:
+            await self.ensure_agent()
+            self.refresh_header()
+            self.post_notice("iTE Cloud", "Signed in again.")
+            return
         conversation = self.query_one("#conversation", VerticalScroll)
         await conversation.remove_children()
         self._message_count = 0

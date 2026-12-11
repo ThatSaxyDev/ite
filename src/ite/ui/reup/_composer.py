@@ -908,6 +908,9 @@ class ComposerMixin:
 
     def on_plan_badge_click(self, event: events.Click) -> None:
         event.stop()
+        if self._cloud_reauth_required:
+            self.run_worker(self._run_cloud_login_flow(), exclusive=False)
+            return
         if self._account_plan_unavailable:
             self.post_notice(
                 "iTE Cloud",
@@ -1832,6 +1835,13 @@ class ComposerMixin:
 
 
     async def _post_no_model_selected_guidance(self) -> None:
+        if self._cloud_reauth_required:
+            await self.add_assistant_card(
+                "Sign in again",
+                CopyableMarkdown("Your iTE Cloud session expired. Run `/login` to reconnect."),
+                css_class="system",
+            )
+            return
         body = (
             "- Subscribe to [iTE Pro](https://ite.kiishi.live/pricing) to use bundled cloud models when your plan includes them.\n"
             "- Run `/setup` to add local Ollama, OpenRouter, or another OpenAI-compatible provider."
