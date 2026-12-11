@@ -1,6 +1,7 @@
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from click.testing import CliRunner
@@ -19,6 +20,49 @@ class CLIModeRoutingTests(unittest.TestCase):
 
     def _config(self) -> Config:
         return Config(cwd=self.cwd, api_key="test-key", base_url="http://localhost:11434/v1")
+
+    def test_cli_help_explains_workspace_and_serve_commands(self) -> None:
+        help_text = self.runner.invoke(main, ["--help"]).output
+        self.assertIn("██╗ ████████╗ ███████╗", help_text)
+        self.assertIn("Run ite to open the terminal UI in the current directory", help_text)
+        self.assertIn("ite --cwd /path/to/project", help_text)
+        self.assertIn("ite --resume-last", help_text)
+        self.assertIn("Run the local runtime for the iTE desktop app", self.runner.invoke(main, ["serve", "--help"]).output)
+        self.assertIn("iTE Cloud host supervisor", self.runner.invoke(main, ["remote", "serve", "--help"]).output)
+        self.assertIn("Save an MCP server by URL or local command", self.runner.invoke(main, ["mcp", "--help"]).output)
+        self.assertNotIn("████████╗", self.runner.invoke(main, ["cloud", "--help"]).output)
+
+    def test_cloud_status_does_not_create_or_rewrite_config(self) -> None:
+        config_dir = self.cwd / "global"
+        config_dir.mkdir()
+        system_config = config_dir / "config.toml"
+        system_config.write_text('cloud_api_url = "https://obsolete.example"\n', encoding="utf-8")
+        workspace_dir = self.cwd / "project"
+        workspace_dir.mkdir()
+        project_settings = workspace_dir / ".ite"
+        args = ["--cwd", str(workspace_dir), "cloud", "status"]
+        cloud_result = SimpleNamespace(
+            auth=SimpleNamespace(state="valid", message="", is_valid=True),
+            user={"email": "operator@example.com"}, entitlements={"proAccess": True},
+        )
+        with (
+            patch("ite.config.loader.get_config_dir", return_value=config_dir),
+            patch("ite.cloud.get_cloud_entitlements_result", return_value=cloud_result) as check,
+        ):
+            result = self.runner.invoke(main, args)
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertIn("operator@example.com", result.output)
+            self.assertFalse(project_settings.exists())
+            self.assertEqual(check.call_args.args[0].cwd, workspace_dir)
+
+            project_settings.mkdir()
+            config_file = project_settings / "config.toml"
+            config_file.write_text("hooks_enabled = false\n", encoding="utf-8")
+            result = self.runner.invoke(main, args)
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertEqual(config_file.read_text(encoding="utf-8"), "hooks_enabled = false\n")
+            self.assertEqual(list(project_settings.iterdir()), [config_file])
+            self.assertEqual(system_config.read_text(encoding="utf-8"), 'cloud_api_url = "https://obsolete.example"\n')
 
     def test_default_uses_reup_runner(self) -> None:
         with (

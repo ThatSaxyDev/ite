@@ -15,6 +15,7 @@ from ite.config.loader import (
     load_config,
     save_mcp_server_config,
 )
+from ite.ui.branding import ITE_WORDMARK
 
 
 console = Console()
@@ -41,7 +42,11 @@ class _HintingMixin:
 
 
 class IteGroup(_HintingMixin, click.Group):
-    pass
+    def format_help_text(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
+        formatter.write_paragraph()
+        with formatter.indentation():
+            formatter.write_text("\b\n" + "\n".join(line.strip() for line in ITE_WORDMARK))
+        super().format_help_text(ctx, formatter)
 
 
 def _load_runtime_config(
@@ -51,10 +56,12 @@ def _load_runtime_config(
     api_key: str | None,
     base_url: str | None,
     extra_roots: tuple[Path, ...] = (),
+    read_only: bool = False,
 ) -> Config:
-    ensure_workspace_layout(workspace_dir)
+    if not read_only:
+        ensure_workspace_layout(workspace_dir)
     try:
-        config = load_config(cwd=workspace_dir)
+        config = load_config(cwd=workspace_dir, persist_normalizations=not read_only)
     except Exception as exc:
         console.print(f"[error]Configuration error: {exc}[/error]")
         raise click.Abort() from exc
@@ -156,7 +163,7 @@ def _run_main_app(
     "--cwd",
     "-w",
     type=click.Path(exists=True, file_okay=False, path_type=Path),
-    help="Current working directory",
+    help="Workspace directory. Defaults to the current directory.",
 )
 @click.option("--model", "-m", help="Model name to use")
 @click.option("--api-key", "-k", help="API key for the LLM provider")
@@ -177,6 +184,12 @@ def main(
     resume_last: bool,
     upgrade: bool,
 ) -> None:
+    """Run ite to open the terminal UI in the current directory.
+
+    \b
+    ite --cwd /path/to/project    Open a different workspace
+    ite --resume-last             Resume the latest session in this workspace
+    """
     workspace_dir = cwd or Path.cwd()
     ctx.ensure_object(dict)
     ctx.obj["workspace_dir"] = workspace_dir
@@ -203,7 +216,7 @@ def mcp_group() -> None:
 
 @main.group("remote")
 def remote_group() -> None:
-    """Run iTE as a cloud runtime for the mobile app."""
+    """Manage an iTE Cloud host for provisioned users."""
 
 
 @main.command("serve")
@@ -261,7 +274,7 @@ def serve(
     project_id: str,
     project_name: str,
 ) -> None:
-    """Run iTE headless for local clients such as the desktop app.
+    """Run the local runtime for the iTE desktop app.
 
     Writes a `local.json` descriptor beside the runtime bridge state so a client
     can discover the port, pair code, and TLS fingerprint without configuration.
@@ -467,7 +480,7 @@ def remote_host_forget(yes: bool) -> None:
     help="Where per-user runtime directories live. Defaults to /var/lib/ite on root.",
 )
 def remote_serve(base_dir: Path | None) -> None:
-    """Serve every provisioned user on this machine.
+    """Run the iTE Cloud host supervisor for provisioned users.
 
     Runs the host supervisor: it holds one control connection to iTE Cloud and
     starts an isolated runtime process per user on demand. It does not run agent
@@ -553,7 +566,7 @@ def cloud_login(ctx: click.Context, open_browser: bool) -> None:
 @cloud_group.command("status")
 @click.pass_context
 def cloud_status(ctx: click.Context) -> None:
-    """Show the current iTE Cloud session status."""
+    """Show the current iTE Cloud session status without changing the workspace."""
     from ite.cloud import get_cloud_entitlements_result
 
     config = _load_runtime_config(
@@ -561,6 +574,7 @@ def cloud_status(ctx: click.Context) -> None:
         model=None,
         api_key=None,
         base_url=None,
+        read_only=True,
     )
     result = get_cloud_entitlements_result(config)
     auth = result.auth
@@ -631,6 +645,7 @@ def mcp_add(
     command_args: tuple[str, ...],
     scope: str,
 ) -> None:
+    """Save an MCP server by URL or local command."""
     workspace_dir = Path(ctx.obj.get("workspace_dir") or Path.cwd())
     ensure_workspace_layout(workspace_dir)
     normalized_scope = _normalize_mcp_scope(scope)

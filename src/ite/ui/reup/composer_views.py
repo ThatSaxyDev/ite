@@ -10,6 +10,8 @@ from rich.cells import cell_len
 from rich.console import Group
 from rich.text import Text
 
+from ite.ui.branding import ITE_WORDMARK
+
 from .command_completion import ArgumentChoice, argument_choices
 from .model_labels import compact_model_label
 
@@ -758,20 +760,11 @@ def build_empty_state_welcome(title: str, styles: dict[str, str] | None = None) 
 
 def build_empty_state_ascii(styles: dict[str, str] | None = None) -> Text:
     theme = styles or {}
-    lines = [
-        "  ██╗ ████████╗ ███████╗",
-        "  ╚═╝ ╚══██╔══╝ ██╔════╝",
-        "  ██╗    ██║    █████╗  ",
-        "  ██║    ██║    ██╔══╝  ",
-        "  ██║    ██║    ███████╗",
-        "  ╚═╝    ╚═╝    ╚══════╝",
-    ]
-    art = Text(justify="center")
-    for index, line in enumerate(lines):
-        art.append(line, style=f"bold {theme.get('secondary', '#8d94a0')}")
-        if index < len(lines) - 1:
-            art.append("\n")
-    return art
+    return Text(
+        "\n".join(ITE_WORDMARK),
+        style=f"bold {theme.get('secondary', '#8d94a0')}",
+        justify="center",
+    )
 
 
 def build_empty_state_renderable(
