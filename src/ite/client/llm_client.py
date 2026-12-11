@@ -23,6 +23,7 @@ from ite.utils.errors import format_provider_error
 from ite.cloud import get_cloud_session
 from ite.cloud import get_bundled_models
 from ite.config.loader import load_saved_custom_provider
+from ite.model_metadata import is_subq_savant_model, subq_reasoning_effort
 from ite import __version__
 import httpx
 import ssl
@@ -875,6 +876,11 @@ class LLMClient:
             if "extra_body" not in kwargs:
                 kwargs["extra_body"] = {}
             kwargs["extra_body"].update(deepseek_extra)
+        if is_subq_savant_model(self.config.model_name):
+            kwargs["temperature"] = 1.0
+            kwargs.setdefault("extra_body", {})["reasoning_effort"] = subq_reasoning_effort(
+                self.config.model.reasoning_effort,
+            )
 
         for attempt in range(self._max_retries + 1):
             emitted_event = False
@@ -993,6 +999,11 @@ class LLMClient:
             kwargs["max_tokens"] = max_tokens
         if temperature is not None:
             kwargs["temperature"] = temperature
+        if is_subq_savant_model(self.config.model_name):
+            kwargs["temperature"] = 1.0
+            kwargs["extra_body"] = {
+                "reasoning_effort": subq_reasoning_effort(self.config.model.reasoning_effort),
+            }
 
         for attempt in range(self._max_retries + 1):
             try:
@@ -1100,6 +1111,8 @@ class LLMClient:
         
         if _is_deepseek_model_name(model_name):
             request_payload["reasoningEffort"] = self._reasoning_effort_value()
+        elif self.config.model.reasoning_effort in {"none", "minimal", "low", "medium", "high", "xhigh", "max"}:
+            request_payload["reasoningEffort"] = self.config.model.reasoning_effort
 
         if visual_budget:
             request_payload["visual_token_budget"] = visual_budget
@@ -1167,6 +1180,8 @@ class LLMClient:
             "maxTokens": max_tokens if max_tokens is not None else CLOUD_TEXT_MAX_TOKENS,
             "temperature": temperature if temperature is not None else self.config.temperature,
         }
+        if self.config.model.reasoning_effort in {"none", "minimal", "low", "medium", "high", "xhigh", "max"}:
+            request_payload["reasoningEffort"] = self.config.model.reasoning_effort
 
         try:
             status_code, payload = await self._post_cloud_inference(
@@ -1311,7 +1326,7 @@ class LLMClient:
                     text_delta=TextDelta(content=delta.content),
                 )
 
-            reasoning_delta = getattr(delta, "reasoning_content", None)
+            reasoning_delta = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
             if reasoning_delta:
                 reasoning_parts.append(str(reasoning_delta))
 
@@ -1389,7 +1404,7 @@ class LLMClient:
 
         if message.content:
             text_delta = TextDelta(content=message.content)
-        reasoning_content = getattr(message, "reasoning_content", None)
+        reasoning_content = getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None)
 
         tool_calls: list[ToolCall] = []
 

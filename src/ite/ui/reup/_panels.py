@@ -32,7 +32,7 @@ from ite.agent.session_manager import SessionManager, SessionSnapshot
 
 from ite.attachment_refs import discover_attachable_files, extract_at_query, extract_inline_attachment_refs, resolve_inline_attachment_refs, suggest_inline_attachment_paths
 from ite.attachments import Attachment, AttachmentManager, queue_attachment_paths, build_user_model_content, build_user_text_with_manifest
-from ite.model_metadata import detect_vision_from_model_name
+from ite.model_metadata import detect_vision_from_model_name, is_subq_savant_model
 from ite.cloud import CloudAuthError, CloudConnectionError, CloudSessionState, clear_cloud_auth, ensure_cloud_auth, get_activity, get_bundled_models_result, get_cloud_auth_status, get_cloud_entitlements_result, get_remote_companion_access_status, get_usage_summary, has_stored_cloud_auth, is_cloud_api_reachable, mark_cloud_signed_out
 from ite.cloud.services import generate_cloud_session_title
 from ite.commands import build_registry
@@ -269,6 +269,15 @@ class PanelsMixin:
             )
         ) or "fallback_default"
         next_source_kind = selected_item_source_kind or selected_source_kind
+        old_model = self.config.model_name
+        next_reasoning_effort = self.config.model.reasoning_effort
+        subq_selection = is_subq_savant_model(selected)
+        catalog_reasoning = any(
+            item.get("model_name") in {selected, old_model} and item.get("reasoning")
+            for item in self._bundled_models_cache
+        )
+        if selected != old_model and (catalog_reasoning or subq_selection != is_subq_savant_model(old_model)):
+            next_reasoning_effort = None
 
         try:
             save_system_config(
@@ -278,6 +287,7 @@ class PanelsMixin:
                 context_window=next_context_window,
                 context_window_source=next_context_window_source,
                 source_kind=next_source_kind or None,
+                reasoning_effort=next_reasoning_effort if subq_selection or catalog_reasoning else None,
                 cloud_auth_enabled=self.config.cloud_auth_enabled,
                 cloud_api_url=self.config.cloud_api_url,
                 cloud_client_id=self.config.cloud_client_id,
@@ -286,10 +296,10 @@ class PanelsMixin:
             self.post_system("Model", str(exc), is_error=True)
             return
 
-        old_model = self.config.model_name
         self.config.api_key = next_api_key
         self.config.base_url = next_base_url
         self.config.model.name = selected
+        self.config.model.reasoning_effort = next_reasoning_effort
         self.config.model.context_window = next_context_window
         self.config.model.context_window_source = next_context_window_source
         self.config.model.source_kind = next_source_kind or None

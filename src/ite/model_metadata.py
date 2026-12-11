@@ -4,6 +4,16 @@ from dataclasses import dataclass
 from typing import Any
 
 
+def is_subq_savant_model(model_name: str) -> bool:
+    return model_name.strip().lower() == "subq-savant-1.4"
+
+
+def subq_reasoning_effort(value: str | None) -> str:
+    return {"low": "low", "minimal": "low", "max": "max", "xhigh": "max"}.get(
+        str(value or "").strip().lower(), "high",
+    )
+
+
 @dataclass(frozen=True)
 class ModelMetadata:
     model_name: str

@@ -203,6 +203,28 @@ class LLMClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("toolChoice", payload)
         self.assertNotIn("hello", json.dumps(envelope))
 
+    async def test_subq_cloud_requests_use_provider_default_and_selected_effort(self) -> None:
+        client = LLMClient(self._bundled_config("subq-savant-1.4"))
+        messages = [{"role": "user", "content": "hello"}]
+        session = object()
+        streamed = []
+
+        async def stream(_session, payload):
+            streamed.append(payload)
+            yield StreamEvent(type=StreamEventType.MESSAGE_COMPLETE, reasoning_content="working")
+
+        with (
+            patch.object(client, "_resolve_cloud_session", return_value=session),
+            patch.object(client, "_stream_cloud_inference_events", side_effect=stream),
+            patch.object(client, "_post_cloud_inference", AsyncMock(return_value=(200, {"ok": True, "output": "hello"}))) as post,
+        ):
+            events = [event async for event in client._cloud_chat_completion(messages)]
+            self.assertNotIn("reasoningEffort", streamed[0])
+            self.assertEqual(events[-1].reasoning_content, "working")
+            client.config.model.reasoning_effort = "max"
+            self.assertEqual(await client._cloud_complete_text(messages), "hello")
+            self.assertEqual(post.await_args.args[1]["reasoningEffort"], "max")
+
     async def test_cloud_stream_falls_back_to_plain_payload_for_old_api(self) -> None:
         captured: list[dict] = []
         config = self._bundled_config()

@@ -60,6 +60,12 @@ REASONING_LEVELS: list[tuple[str, str, str]] = [
 
 DEFAULT_REASONING_EFFORT = "low"
 
+SUBQ_REASONING_LEVELS = [
+    ("low", "Low", "Short answers and faster responses"),
+    ("high", "High", "Default for most analysis and agent work"),
+    ("max", "Max", "Complex questions and long inputs"),
+]
+
 
 def reasoning_effort_display_label(value: str | None) -> str:
     """Return the human label for a reasoning-effort value (defaults to High)."""

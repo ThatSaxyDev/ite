@@ -806,6 +806,7 @@ def _parse_bundled_models(payload: dict[str, Any]) -> list[dict[str, Any]]:
                 "capabilities": capabilities
                 if isinstance(capabilities, list)
                 else None,
+                "reasoning": item.get("reasoning") if isinstance(item.get("reasoning"), dict) else None,
                 "available": available,
                 "unavailable_reason": unavailable_reason,
             }

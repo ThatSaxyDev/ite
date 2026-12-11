@@ -51,10 +51,12 @@ from ite.git.commit_messages import validate_commit_message
 from ite.model_metadata import (
     format_context_window_label,
     parse_openrouter_model_metadata,
+    subq_reasoning_effort,
 )
 from ite.ui.reup.model_labels import (
     DEFAULT_REASONING_EFFORT,
     REASONING_LEVELS,
+    SUBQ_REASONING_LEVELS,
     bundled_model_display_label,
     compact_model_label,
     reasoning_effort_display_label,
@@ -1561,9 +1563,13 @@ class ThinkingLevelModal(ModalScreen[str | None]):
         ("enter", "select", "Select"),
     ]
 
-    def __init__(self, current: str, *, model_label: str) -> None:
+    def __init__(self, current: str, *, model_label: str, subq: bool = False,
+                 levels: list[tuple[str, str, str]] | None = None) -> None:
         super().__init__()
-        self._current = str(current or "").strip().lower() or DEFAULT_REASONING_EFFORT
+        self._levels = levels if levels is not None else (SUBQ_REASONING_LEVELS if subq else REASONING_LEVELS)
+        self._current = subq_reasoning_effort(current) if subq else (
+            str(current or "").strip().lower() or DEFAULT_REASONING_EFFORT
+        )
         self._model_label = str(model_label or "Model").strip()
 
     def compose(self) -> ComposeResult:
@@ -1588,7 +1594,7 @@ class ThinkingLevelModal(ModalScreen[str | None]):
         table = self.query_one("#thinking-levels", DataTable)
         table.add_columns("Level", "Description", "Current")
         initial_row = 0
-        for index, (wire_value, label, description) in enumerate(REASONING_LEVELS):
+        for index, (wire_value, label, description) in enumerate(self._levels):
             table.add_row(
                 label,
                 description,
@@ -1596,7 +1602,7 @@ class ThinkingLevelModal(ModalScreen[str | None]):
             )
             if wire_value == self._current:
                 initial_row = index
-        if REASONING_LEVELS:
+        if self._levels:
             table.move_cursor(row=initial_row, column=0)
 
     def action_cursor_up(self) -> None:
@@ -1612,8 +1618,8 @@ class ThinkingLevelModal(ModalScreen[str | None]):
         self._dismiss_row(table.cursor_row)
 
     def _dismiss_row(self, row: int) -> None:
-        if 0 <= row < len(REASONING_LEVELS):
-            self.dismiss(REASONING_LEVELS[row][0])
+        if 0 <= row < len(self._levels):
+            self.dismiss(self._levels[row][0])
 
     @on(DataTable.RowSelected, "#thinking-levels")
     def on_row_selected(self, event: DataTable.RowSelected) -> None:

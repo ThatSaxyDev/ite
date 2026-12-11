@@ -33,7 +33,7 @@ from ite.agent.session_manager import SessionManager, SessionSnapshot
 
 from ite.attachment_refs import attachment_copy_text, format_attachment_ref, discover_attachable_files, extract_at_query, extract_inline_attachment_refs, parse_dropped_file_paths, resolve_inline_attachment_refs, suggest_inline_attachment_paths
 from ite.attachments import MAX_ATTACHMENTS, Attachment, AttachmentManager, queue_attachment_paths, build_user_model_content, build_user_text_with_manifest
-from ite.model_metadata import detect_vision_from_model_name
+from ite.model_metadata import detect_vision_from_model_name, is_subq_savant_model, subq_reasoning_effort
 from ite.cloud import CloudAuthError, CloudConnectionError, CloudSessionState, clear_cloud_auth, ensure_cloud_auth, get_activity, get_bundled_models_result, get_cloud_auth_status, get_cloud_entitlements_result, get_remote_companion_access_status, get_usage_summary, has_stored_cloud_auth, is_cloud_api_reachable, mark_cloud_signed_out
 from ite.cloud.services import generate_cloud_session_title
 from ite.commands import build_registry
@@ -176,6 +176,16 @@ class ComposerMixin:
         except Exception:
             pass
         model_display_name = self._model_display_name()
+        reasoning_label = None
+        catalog_reasoning = self._catalog_reasoning_profile()
+        profile = self._active_reasoning_profile(catalog_reasoning)
+        if profile:
+            levels, current = profile
+            reasoning_label = dict((level, label) for level, label, _ in levels)[current]
+        elif catalog_reasoning is None and is_subq_savant_model(self.config.model_name):
+            reasoning_label = subq_reasoning_effort(self.config.model.reasoning_effort).capitalize()
+        elif self._is_deepseek_model():
+            reasoning_label = reasoning_effort_display_label(self.config.model.reasoning_effort)
         if (
             model_display_name != "select model"
             and self.agent
@@ -230,11 +240,7 @@ class ComposerMixin:
             show_usage=self._is_bundled_model(),
             show_context=False,
             available_width=max(1, available_width - 16) if available_width else None,
-            reasoning_label=(
-                reasoning_effort_display_label(self.config.model.reasoning_effort)
-                if self._is_deepseek_model()
-                else None
-            ),
+            reasoning_label=reasoning_label,
         )
         self._composer_attach_hitbox = attach_hitbox
         self._composer_model_hitbox = model_hitbox
@@ -971,12 +977,41 @@ class ComposerMixin:
         target = "off" if session.plan_mode_enabled else "on"
         await self._run_plan_command_native([target])
 
+    def _catalog_reasoning_profile(self) -> dict[str, Any] | None:
+        if not self._is_bundled_model():
+            return None
+        for entry in self._bundled_models_cache:
+            if entry.get("model_name") == self.config.model_name:
+                profile = entry.get("reasoning")
+                return profile if isinstance(profile, dict) else None
+        return None
+
+    def _active_reasoning_profile(self, profile: dict[str, Any] | None) -> tuple[list[tuple[str, str, str]], str] | None:
+        if profile is None or not isinstance(profile.get("levels"), list):
+            return None
+        labels = {"none": "Off", "minimal": "Minimal", "low": "Low", "medium": "Medium",
+                  "high": "High", "xhigh": "Extra High", "max": "Max"}
+        default = profile.get("defaultLevel")
+        ids = [level for level in profile["levels"] if isinstance(level, str) and level in labels]
+        if not isinstance(default, str) or default not in ids:
+            return None
+        configured = self.config.model.reasoning_effort
+        levels = [(level, labels[level], "Default" if level == default else "") for level in ids]
+        return levels, configured if configured in ids else default
+
     async def _open_thinking_level_modal_from_meta(self) -> None:
-        if not self._is_deepseek_model():
+        catalog_reasoning = self._catalog_reasoning_profile()
+        subq = catalog_reasoning is None and is_subq_savant_model(self.config.model_name)
+        profile = self._active_reasoning_profile(catalog_reasoning)
+        if not profile and not subq and not self._is_deepseek_model():
             return
         current = str(self.config.model.reasoning_effort or "").strip()
         model_label = self._model_display_name()
-        modal = ThinkingLevelModal(current, model_label=model_label)
+        if profile:
+            levels, current = profile
+            modal = ThinkingLevelModal(current, model_label=model_label, levels=levels)
+        else:
+            modal = ThinkingLevelModal(current, model_label=model_label, subq=subq)
         result = await self._open_modal(modal)
         if result is None or result == current:
             return
