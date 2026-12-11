@@ -11,6 +11,7 @@ from rich.console import Group
 from rich.text import Text
 
 from .command_completion import ArgumentChoice, argument_choices
+from .model_labels import compact_model_label
 
 
 @dataclass(frozen=True)
@@ -67,6 +68,7 @@ def composer_meta_text(
         status_text = "guiding" if learning_phase == "guiding" else "your turn"
         status_style = f"bold {success}"
     branch_style = f"bold {fg}" if branch_label != "no-git" else f"bold {muted}"
+    max_model_cells = min(32, cell_len(model_name))
 
     def _meter(
         *,
@@ -138,7 +140,7 @@ def composer_meta_text(
         tuple[int, int],
     ]:
         segments: list[tuple[str, list[tuple[str, str]], str | None]] = []
-        display_model = _shorten(model_name, model_cells) if model_cells else model_name
+        display_model = compact_model_label(model_name, model_cells or max_model_cells)
         display_branch = (
             _shorten(branch_label, branch_cells) if branch_cells else branch_label
         )
@@ -298,7 +300,7 @@ def composer_meta_text(
     reserved_width = cell_len("📎  ") + cell_len("  plan off") + cell_len("  git  ▾")
     flow_width = 0
     available_for_names = max(4, width - reserved_width - flow_width)
-    model_cells = max(4, min(cell_len(model_name), available_for_names // 2))
+    model_cells = max(4, min(max_model_cells, available_for_names // 2))
     branch_cells = max(2, available_for_names - model_cells)
     compact = _build(
         spacer="    ",
@@ -312,7 +314,7 @@ def composer_meta_text(
     if cell_len(compact[0].plain) <= width:
         return compact
 
-    for model_cells in range(cell_len(model_name), 0, -1):
+    for model_cells in range(max_model_cells, 0, -1):
         compact = _build(
             spacer="    ",
             include_usage=False,

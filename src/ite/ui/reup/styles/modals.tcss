@@ -685,6 +685,16 @@ ModelPickerModal .modal {
     overflow: hidden;
 }
 
+ModelPickerModal #models {
+    overflow-x: hidden;
+}
+
+ModelPickerModal #model-picker-selection {
+    height: auto;
+    max-height: 3;
+    color: $foreground-muted;
+}
+
 ThemePickerModal .theme-picker-modal {
     width: 96;
     height: 32;

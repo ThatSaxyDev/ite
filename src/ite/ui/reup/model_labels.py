@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from rich.cells import cell_len, set_cell_size
+
 BUNDLED_MODEL_DISPLAY_NAMES_BY_MODEL: dict[str, str] = {
     "deepseek-v4": "DeepSeek V4",
     "deepseek-flash": "DeepSeek Flash",
@@ -20,6 +22,29 @@ def bundled_model_display_label(model_name: str, label: str | None = None) -> st
     if public_name:
         return public_name
     return str(label or normalized_model).strip()
+
+
+def compact_model_label(label: str, width: int) -> str:
+    """Fit a model label while keeping its recognizable name and variant visible."""
+    if cell_len(label) <= width:
+        return label
+    if width <= 1:
+        return "…" if width == 1 else ""
+    name = label.rsplit("/", 1)[-1] or label
+    if cell_len(name) <= width:
+        return name
+    tail_width = min(7, (width - 1) // 3)
+    _, separator, variant = name.rpartition(":")
+    tail = ""
+    if separator and variant and cell_len(separator + variant) <= tail_width:
+        tail = separator + variant
+    elif tail_width:
+        for char in reversed(name):
+            if cell_len(char + tail) > tail_width:
+                break
+            tail = char + tail
+    head = set_cell_size(name, width - cell_len(tail) - 1).rstrip()
+    return f"{head}…{tail}"
 
 
 # DeepSeek reasoning-effort levels, 1:1 with the upstream API. `none` disables

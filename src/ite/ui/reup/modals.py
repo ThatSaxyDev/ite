@@ -11,6 +11,7 @@ from typing import Any, Iterable, Literal
 from urllib.parse import urlparse
 
 import httpx
+from rich.cells import cell_len
 from rich.console import Group
 from rich.rule import Rule
 from rich.table import Table
@@ -55,6 +56,7 @@ from ite.ui.reup.model_labels import (
     DEFAULT_REASONING_EFFORT,
     REASONING_LEVELS,
     bundled_model_display_label,
+    compact_model_label,
     reasoning_effort_display_label,
 )
 
@@ -1158,6 +1160,7 @@ class BranchPickerModal(ModalScreen[dict[str, str] | None]):
 
 class ModelPickerModal(ModalScreen[dict[str, Any] | None]):
     BINDINGS = [("escape", "dismiss", "Dismiss")]
+    CAPABILITIES_WIDTH = 16
 
     def __init__(
         self,
@@ -1177,6 +1180,9 @@ class ModelPickerModal(ModalScreen[dict[str, Any] | None]):
         self._model_sources: list[str] = []
         self._model_saved_profile: list[bool] = []
         self._model_context_windows: list[int | None] = []
+        self._shortened_model_labels: list[bool] = []
+        self._model_capabilities: list[list[Any] | None] = []
+        self._table_width = 0
 
     @staticmethod
     def _empty_models_message() -> str:
@@ -1204,6 +1210,7 @@ class ModelPickerModal(ModalScreen[dict[str, Any] | None]):
             )
             with Container(classes="modal-list resume-list"):
                 yield DataTable(id="models", classes="resume-table", cursor_type="row")
+            yield Static(id="model-picker-selection", markup=False)
             yield Label("", classes="modal-body", id="model-picker-refresh")
             with Horizontal(classes="modal-actions resume-actions"):
                 yield Button(
@@ -1214,16 +1221,43 @@ class ModelPickerModal(ModalScreen[dict[str, Any] | None]):
 
     async def on_mount(self) -> None:
         table = self.query_one("#models", DataTable)
-        for column in ("Model", "Source", "Context", "Capabilities", "Status", "Current"):
-            table.add_column(column)
         self._populate_table(table)
         refresh_label = self.query_one("#model-picker-refresh", Label)
         refresh_label.update(self._model_count_label(len(self._model_names)))
 
+    def on_resize(self, _event: events.Resize) -> None:
+        self.call_after_refresh(self._resize_model_table)
+
+    def _resize_model_table(self) -> None:
+        table = self.query_one("#models", DataTable)
+        width = table.content_size.width
+        if width and width != self._table_width:
+            self._populate_table(table)
+
     def _populate_table(self, table: DataTable) -> None:
-        table.clear()
+        previous_row = table.cursor_row
+        selected_id = (
+            self._model_entry_ids[previous_row]
+            if 0 <= previous_row < len(self._model_entry_ids)
+            else ""
+        )
+        table.clear(columns=True)
+        self._table_width = table.content_size.width
+        # Leave room for the vertical scrollbar even before the list overflows.
+        width = max(1, (self._table_width or min(self.app.size.width, 108) - 8) - 1)
+        columns = [("Source", 10), ("Context", 7)]
+        if width >= 78:
+            columns.extend((("Capabilities", self.CAPABILITIES_WIDTH), ("Status", 11)))
+        columns.append(("Current", 7))
+        padding = 2 * table.cell_padding * (1 + len(columns))
+        model_width = max(1, width - sum(size for _, size in columns) - padding)
+        table.add_column("Model", width=model_width)
+        for heading, size in columns:
+            table.add_column(heading, width=size)
+
         self._model_entry_ids = []
         self._model_names = []
+        self._shortened_model_labels = []
         self._model_available = []
         self._model_unavailable_reasons = []
         self._model_sources = []
@@ -1242,8 +1276,10 @@ class ModelPickerModal(ModalScreen[dict[str, Any] | None]):
             entry_id = str(item.get("entry_id") or model_name).strip()
             if not model_name:
                 continue
+            display_label = compact_model_label(label, model_width)
             self._model_entry_ids.append(entry_id)
             self._model_names.append(model_name)
+            self._shortened_model_labels.append(display_label != label)
             self._model_available.append(available)
             self._model_unavailable_reasons.append(unavailable_reason)
             self._model_sources.append(provider)
@@ -1256,28 +1292,31 @@ class ModelPickerModal(ModalScreen[dict[str, Any] | None]):
             self._model_capabilities.append(
                 capabilities if isinstance(capabilities, list) else None
             )
-            table.add_row(
-                label,
-                provider,
-                format_context_window_label(self._model_context_windows[-1]),
-                ", ".join(str(c) for c in self._model_capabilities[-1]) if self._model_capabilities[-1] else "",
-                "Available" if available else "Unavailable",
-                "✓"
-                if (
+            cells = {
+                "Source": provider,
+                "Context": format_context_window_label(self._model_context_windows[-1]),
+                "Capabilities": ", ".join(str(c) for c in self._model_capabilities[-1] or []),
+                "Status": "Available" if available else "Unavailable",
+                "Current": "✓" if (
                     entry_id == self._current_entry_id
                     if self._current_entry_id
                     else model_name == self._current
-                )
-                else "",
+                ) else "",
+            }
+            table.add_row(
+                Text(display_label),
+                *(Text(cells[heading], no_wrap=True, overflow="ellipsis") for heading, _ in columns),
             )
         if self._model_names:
             initial_row = 0
-            if self._current_entry_id and self._current_entry_id in self._model_entry_ids:
+            if selected_id and selected_id in self._model_entry_ids:
+                initial_row = self._model_entry_ids.index(selected_id)
+            elif self._current_entry_id and self._current_entry_id in self._model_entry_ids:
                 initial_row = self._model_entry_ids.index(self._current_entry_id)
             elif self._current in self._model_names:
                 initial_row = self._model_names.index(self._current)
             table.move_cursor(row=initial_row, column=0)
-            self._refresh_selection_state(initial_row)
+        self._refresh_selection_state(table.cursor_row)
 
     def update_models(
         self, models: list[dict[str, Any]], *, current_entry_id: str = ""
@@ -1299,6 +1338,19 @@ class ModelPickerModal(ModalScreen[dict[str, Any] | None]):
         select_button = self.query_one("#select", Button)
         delete_button = self.query_one("#delete", Button)
         help_text = self.query_one("#model-picker-help", Static)
+        selection = self.query_one("#model-picker-selection", Static)
+        table = self.query_one("#models", DataTable)
+        details = []
+        if 0 <= row < len(self._model_names):
+            name = self._model_names[row]
+            if self._shortened_model_labels[row]:
+                details.append(name)
+            capabilities = ", ".join(map(str, self._model_capabilities[row] or []))
+            if capabilities and (len(table.columns) < 6 or cell_len(capabilities) > self.CAPABILITIES_WIDTH):
+                details.append(capabilities)
+        selection.update(Text("\n".join(details), overflow="fold"))
+        selection.display = bool(details)
+        table.tooltip = self._model_names[row] if details else None
         if not (0 <= row < len(self._model_names)):
             select_button.disabled = True
             delete_button.disabled = True
