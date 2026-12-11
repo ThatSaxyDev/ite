@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 import json
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -19,6 +20,25 @@ from ite.tools.base import ToolInvocation
 from ite.tools.base import ToolMetadata
 from ite.tools.base import ToolResult
 from ite.tools.base import ToolRiskLevel
+
+
+HANDOFF_FAILURE = "The subagent returned raw tool-call text without a usable result."
+_RAW_TOOL_CALL_FRAGMENTS = re.compile(
+    r'<\|SQML\|\s+parameter\b[^>]*>.*?</\|SQML\|\s+parameter\s*>'
+    r'|</?\|SQML\|\s+(?:calls|invoke)\b[^>]*>'
+    r'|<\|?tool_call\|?>.*?<\|?/tool_call\|?>',
+    re.DOTALL,
+)
+
+
+def is_raw_tool_call_handoff(summary: str, findings: list[str], actions: list[str]) -> bool:
+    """Recognize serialized calls that leaked into the final answer as text."""
+    return (
+        bool(summary.strip())
+        and not findings
+        and not actions
+        and not _RAW_TOOL_CALL_FRAGMENTS.sub("", summary).strip()
+    )
 
 
 class SubagentParams(BaseModel):
@@ -865,6 +885,14 @@ MANDATORY DIRECTIVE FOR INITIALIZATION:
 
         response_text = final_response or ""
         summary, findings, actions = self._normalize_response_payload(response_text)
+        if (
+            not error
+            and terminate_response != "timeout"
+            and is_raw_tool_call_handoff(summary, findings, actions)
+        ):
+            terminate_response = "handoff_failed"
+            error = HANDOFF_FAILURE
+            summary = ""
         finished_at = datetime.now(timezone.utc)
         duration_ms = max(
             0,

@@ -17,6 +17,7 @@ from ite.ui.reup._streaming import StreamingMixin
 from ite.ui.reup.app import ReupApp
 from ite.ui.reup.assistant_typing import AssistantTypingBuffer
 from ite.ui.reup.markdown_widget import CopyableMarkdown
+from ite.ui.reup.widgets.state import TurnTiming
 
 
 async def until(predicate):
@@ -26,6 +27,18 @@ async def until(predicate):
 
 
 class AssistantTypingTests(unittest.IsolatedAsyncioTestCase):
+    def test_live_rate_uses_output_tokens_and_reconciles_round_usage(self):
+        timing = TurnTiming(started_at=0)
+        self.assertEqual(timing.output_rate_label(1), "0 t/s")
+        timing.streaming_output_chars = 400
+        self.assertEqual(timing.output_rate_label(2), "~50 t/s")
+        timing.finish_model_round(80)
+        self.assertEqual(timing.output_rate_label(2), "40 t/s")
+        timing.streaming_output_chars = 160
+        timing.finish_model_round(None)
+        timing.streaming_output_chars = 80
+        self.assertEqual(timing.output_rate_label(4), "~35 t/s")
+
     async def test_network_bursts_pause_and_resume_without_losing_text(self):
         shown = []
 
@@ -147,12 +160,14 @@ class MountedStreamingTests(unittest.IsolatedAsyncioTestCase):
                 app.agent = agent
                 retry = asyncio.Event()
                 release = asyncio.Event()
+                finish = asyncio.Event()
 
                 async def completion(messages, **kwargs):
                     await retry.wait()
                     yield StreamEvent(StreamEventType.RETRYING)
                     await release.wait()
                     yield StreamEvent(StreamEventType.TEXT_DELTA, text_delta=TextDelta("GPUI client found."))
+                    await finish.wait()
                     yield StreamEvent(StreamEventType.MESSAGE_COMPLETE, finish_reason="stop")
 
                 agent.session.client.chat_completion = completion
@@ -180,9 +195,17 @@ class MountedStreamingTests(unittest.IsolatedAsyncioTestCase):
                             await pilot.pause()
                             indicator = app.query_one(".activity-indicator", Static)
                             self.assertIn("Retrying Model", indicator.render().plain)
+                            self.assertNotIn("Round", indicator.render().plain)
+                            release.set()
+                            await until(lambda: "~" in indicator.render().plain)
+                            live_text = app.query_one(".activity-indicator", Static).render().plain
+                            self.assertRegex(live_text, r" · (?:\d+ ms|\d+\.\d s) · ~\d+ t/s$")
+                            self.assertNotIn("Round", live_text)
+                            self.assertFalse(turn.done())
                         finally:
                             retry.set()
                             release.set()
+                            finish.set()
                             await turn
                         footer = app.query_one(".turn-timing", Static).render().plain
                         self.assertRegex(footer, r"^(?:\d+ ms|\d+\.\d s|\d+m \d{2}s)$")

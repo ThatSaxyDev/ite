@@ -20,6 +20,23 @@ def format_turn_duration(seconds: float) -> str:
 class TurnTiming:
     started_at: float
     model_rounds: int = 0
+    reported_output_tokens: int = 0
+    unreported_output_chars: int = 0
+    streaming_output_chars: int = 0
+
+    def finish_model_round(self, completion_tokens: int | None) -> None:
+        if completion_tokens is not None and completion_tokens > 0:
+            self.reported_output_tokens += completion_tokens
+        else:
+            self.unreported_output_chars += self.streaming_output_chars
+        self.streaming_output_chars = 0
+
+    def output_rate_label(self, elapsed: float) -> str:
+        estimated_chars = self.unreported_output_chars + self.streaming_output_chars
+        # Estimate once from the accumulated text length so chunk boundaries don't inflate the rate.
+        output_tokens = self.reported_output_tokens + estimated_chars / 4
+        rate = output_tokens / elapsed if elapsed > 0 else 0
+        return f"{'~' if estimated_chars else ''}{rate:.0f} t/s"
 
 
 @dataclass

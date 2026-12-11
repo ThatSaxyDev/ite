@@ -2428,6 +2428,8 @@ class TurnMixin:
         if turn_id != run_state.active_turn_id:
             return
         timing = run_state.timing
+        if timing is not None and event.type == AgentEventType.TEXT_DELTA:
+            timing.streaming_output_chars += len(event.data.get("content") or "")
         if event.type in (
             AgentEventType.MODEL_REQUEST_START,
             AgentEventType.MODEL_REQUEST_END,
@@ -2435,12 +2437,13 @@ class TurnMixin:
         ):
             if timing is not None:
                 if event.type == AgentEventType.MODEL_REQUEST_END:
+                    timing.finish_model_round(event.data.get("completion_tokens"))
                     return
                 if event.type == AgentEventType.MODEL_REQUEST_START:
                     timing.model_rounds += 1
                     label = self._progress_state_label()
                 else:
-                    label = f"Retrying model · round {timing.model_rounds}"
+                    label = "Retrying model"
                 if session_id == self._active_session_id():
                     self._cancel_activity_resume_timer()
                     self._set_loading_state(label, busy=True)
@@ -2485,12 +2488,10 @@ class TurnMixin:
             content = event.data.get("content", "")
             if content:
                 run_state.turn_made_progress = True
-                self._cancel_activity_resume_timer()
-                self._activity_version += 1
-                if self._activity_widget is not None:
-                    await self._hide_activity_indicator(self._activity_version)
+                first_delta = self._streaming_widget is None
                 await self.stream_assistant_delta(content)
-                self._schedule_activity_indicator_resume()
+                if first_delta:
+                    self._schedule_activity_indicator_resume()
             return
 
         if event.type == AgentEventType.TEXT_COMPLETE:

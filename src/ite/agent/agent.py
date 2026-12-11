@@ -1796,6 +1796,7 @@ class Agent:
             yield AgentEvent(
                 AgentEventType.MODEL_REQUEST_END,
                 {"elapsed_seconds": model_wait,
+                 "completion_tokens": usage.completion_tokens if usage else None,
                  "total_tokens": (usage.total_tokens or usage.prompt_tokens + usage.completion_tokens)
                  if usage else 0},
             )

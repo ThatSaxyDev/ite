@@ -547,6 +547,12 @@ def describe_tool_activity(
             pending = metadata.get("pending_run_ids")
             completed_count = len(completed) if isinstance(completed, list) else 0
             pending_count = len(pending) if isinstance(pending, list) else 0
+            blocked = metadata.get("blocked_run_ids")
+            if isinstance(blocked, list) and blocked:
+                return (
+                    f"Wait finished: {completed_count - len(blocked)} completed, "
+                    f"{len(blocked)} blocked by the session token budget, {pending_count} still pending."
+                )
             return f"Wait finished: {completed_count} completed, {pending_count} still pending."
         return "Failed while waiting for specialist runs."
 

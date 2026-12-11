@@ -355,7 +355,7 @@ class Config(BaseModel):
     max_turns: int = 100
     continue_past_max_turns: bool = True
     subagent_delegation: Literal["automatic", "explicit", "off"] = "automatic"
-    subagent_token_budget: int = Field(default=500_000, ge=1_000)
+    subagent_token_budget: int = Field(default=2_000_000, ge=1_000)
     subagent_max_active: int = Field(default=4, ge=1, le=16)
     subagent_max_writers: int = Field(default=2, ge=1, le=8)
     subagent_worker: bool = Field(default=False, exclude=True)

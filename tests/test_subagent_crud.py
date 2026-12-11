@@ -11,6 +11,12 @@ from ite.tools.base import ToolInvocation, ToolResult
 from ite.tools.registry import create_default_registry
 
 
+RAW_HANDOFF = (
+    '<|SQML| parameter name="path" string="true">README.md</|SQML| parameter>\n'
+    '</|SQML| invoke>\n</|SQML| calls>'
+)
+
+
 def commit_fixture(repo: Path) -> None:
     git(repo, "init", "-q")
     for name in ("edit", "delete", "rename", "keep"):
@@ -123,6 +129,9 @@ def test_two_writers_run_and_overlapping_successor_waits_for_disposition(tmp_pat
         started[label].set()
         if label in {"first", "second"}:
             await asyncio.to_thread(release.wait)
+            await progress_callback({
+                "phase": "usage", "tokens": 319_966 if label == "first" else 460_654,
+            })
         tool = AssignmentFiles(config, workspace, reviewer=reviewer)
         target = "keep" if label == "second" else "edit"
         return await tool.execute(ToolInvocation(
@@ -134,9 +143,17 @@ def test_two_writers_run_and_overlapping_successor_waits_for_disposition(tmp_pat
         started["investigate"].set()
         return ToolResult.success_result("Investigated")
 
+    async def review(invocation, progress_callback=None, *, workspace, reviewer=False):
+        await progress_callback({"phase": "usage", "tokens": 300_000})
+        return await AssignmentFiles(config, workspace, reviewer=reviewer).execute(ToolInvocation(
+            params={"action": "review", "verdict": "approved", "content": "Verified the change."},
+            cwd=workspace.root,
+        ))
+
     async def scenario():
         registry.get("subagent_implementer")._execute_with_progress = implement
         registry.get("subagent_codebase_investigator")._execute_with_progress = investigate
+        registry.get("subagent_code_reviewer")._execute_with_progress = review
 
         async def launch(label, path):
             run, _ = await runtime.spawn(
@@ -163,6 +180,18 @@ def test_two_writers_run_and_overlapping_successor_waits_for_disposition(tmp_pat
                                return_when="all_completed")
             assert first.proposal and second.proposal
             assert blocked.status == "queued"
+            assert runtime.metrics()["totals"]["token_budget"] == 2_000_000
+            reviews = []
+            for writer in (first, second):
+                reviewer, _ = await runtime.spawn(
+                    subagent="code_reviewer", goal="Review the proposed change.",
+                    parent_tool_call_id=None, review_of=writer.run_id,
+                )
+                reviews.append(reviewer)
+            await runtime.wait(run_ids=[review.run_id for review in reviews], timeout_seconds=5,
+                               return_when="all_completed")
+            assert all(reviewer.review and reviewer.review["verdict"] == "approved" for reviewer in reviews)
+            assert runtime.metrics()["totals"]["used_tokens"] == 1_380_620
             runtime.discard_proposal(first.run_id, first.proposal["revision"])
             await runtime.wait(run_ids=[blocked.run_id], timeout_seconds=5, return_when="all_completed")
             assert started["overlap"].is_set()
@@ -257,17 +286,23 @@ def test_reup_assignment_controls_at_narrow_width(tmp_path):
     runtime = SubagentRuntime(
         config=config, session_id="reup-test", tool_registry=create_default_registry(config),
     )
+    runtime._storage = tmp_path / "store"
     run = SubagentRun(
         run_id="agent_001", subagent="code_reviewer", goal="Review login retry handling",
         status="running", created_at=datetime.now(UTC).isoformat(), group_id="group-1",
     )
-    runtime._runs[run.run_id] = run
     verification = SubagentRun(
         run_id="agent_002", subagent="verification_reviewer", goal="Check test coverage",
         status="completed", created_at=run.created_at, group_id=run.group_id,
         review_evidence_note="Received 1 of 2 exact diff pages.",
     )
-    runtime._runs[verification.run_id] = verification
+    failed_handoff = SubagentRun(
+        run_id="agent_003", subagent="codebase_investigator", goal="Inspect the tool traces",
+        status="completed", termination="goal", created_at=run.created_at,
+        group_id=run.group_id, summary=RAW_HANDOFF, current_activity=RAW_HANDOFF,
+    )
+    runtime.restore_state({"runs": [verification.to_dict(), failed_handoff.to_dict()]})
+    runtime._runs[run.run_id] = run
 
     class TestApp(App):
         CSS_PATH = [Path(reup_app.__file__).parent / path for path in reup_app.ReupApp.CSS_PATH]
@@ -281,7 +316,7 @@ def test_reup_assignment_controls_at_narrow_width(tmp_path):
     async def scenario():
         async with TestApp().run_test(size=(58, 18)) as pilot:
             screen = pilot.app.screen
-            assert screen.query_one(OptionList).option_count == 2
+            assert screen.query_one(OptionList).option_count == 3
             assert screen.styles.background.a < 1
             assert "ParentConversation" in pilot.app.export_screenshot()
             assert screen.query_one("#agent-scroll").region.height >= 3
@@ -289,7 +324,13 @@ def test_reup_assignment_controls_at_narrow_width(tmp_path):
             await pilot.press("down")
             assert screen.selected == verification.run_id
             assert "Insufficient evidence" in str(screen.query_one("#agent-heading", Static).content)
-            await pilot.press("up")
+            await pilot.press("down")
+            assert screen.selected == failed_handoff.run_id
+            assert "Handoff failed" in str(screen.query_one("#agent-heading", Static).content)
+            detail = str(screen.query_one("#agent-detail", Static).content)
+            assert "without a usable result" in detail
+            assert "SQML" not in detail
+            await pilot.press("up", "up")
             assert screen.selected == run.run_id
             field = screen.query_one(Input)
             field.focus()
@@ -302,7 +343,14 @@ def test_reup_assignment_controls_at_narrow_width(tmp_path):
     asyncio.run(scenario())
 
 
-def test_normal_worker_inference_exposes_only_the_scoped_tool(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("response", "run_status", "proposal_status"), [
+    ('{"summary":"Updated edit","findings":[],"actions":[]}', "completed", "pending"),
+    (f"Updated edit. The model had previously emitted this trace:\n{RAW_HANDOFF}", "completed", "pending"),
+    (RAW_HANDOFF, "failed", "partial"),
+])
+def test_normal_worker_inference_exposes_only_the_scoped_tool(
+    tmp_path, monkeypatch, response, run_status, proposal_status,
+):
     import asyncio
 
     from ite.client.llm_client import LLMClient
@@ -339,7 +387,7 @@ def test_normal_worker_inference_exposes_only_the_scoped_tool(tmp_path, monkeypa
             assert any("Update completed" in str(message.get("content")) for message in messages)
             yield StreamEvent(
                 type=StreamEventType.TEXT_DELTA,
-                text_delta=TextDelta('{"summary":"Updated edit","findings":[],"actions":[]}'),
+                text_delta=TextDelta(response),
             )
         yield StreamEvent(
             type=StreamEventType.MESSAGE_COMPLETE,
@@ -354,10 +402,15 @@ def test_normal_worker_inference_exposes_only_the_scoped_tool(tmp_path, monkeypa
             write_paths=["edit"], operations=["update"],
         )
         await runtime.wait(run_ids=[run.run_id], timeout_seconds=10, return_when="all_completed")
-        assert run.status == "completed", (run.error, run.summary, run.activity_history)
+        assert run.status == run_status, (run.error, run.summary, run.activity_history)
         assert run.proposal and run.proposal["paths"] == ["edit"]
-        assert run.used_tokens == 240
+        assert run.proposal["status"] == proposal_status
+        assert run.used_tokens == 120 * calls
         assert (repo / "edit").read_text() == "edit baseline\n"
+        if run_status == "failed":
+            assert run.termination == "handoff_failed"
+            assert run.summary == ""
+            assert "without a usable result" in run.current_activity
         await runtime.shutdown()
 
     asyncio.run(scenario())

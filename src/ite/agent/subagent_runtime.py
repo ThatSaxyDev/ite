@@ -36,7 +36,7 @@ from ite.agent.subagent_workspace import (
 from ite.config.config import Config
 from ite.config.loader import get_data_dir
 from ite.tools.base import ToolInvocation, ToolResult
-from ite.tools.subagent import SubagentTool
+from ite.tools.subagent import HANDOFF_FAILURE, SubagentTool, is_raw_tool_call_handoff
 from ite.utils.atomic_file import atomic_write, locked_file
 
 logger = logging.getLogger(__name__)
@@ -238,7 +238,7 @@ class SubagentRuntime:
                 self._increment_metric(subagent, "circuit_breaker_trips")
 
     def _prune_terminal_runs(self) -> None:
-        terminal_statuses = {"completed", "failed", "timeout", "cancelled"}
+        terminal_statuses = {"completed", "failed", "timeout", "cancelled", "blocked"}
         terminal_runs = [
             run
             for run in self._runs.values()
@@ -445,8 +445,14 @@ class SubagentRuntime:
             if not self.can_delegate():
                 self._finish_queued(run, "Session mode changed before dispatch.")
                 continue
-            if sum(candidate.used_tokens for candidate in self._runs.values()) >= self.config.subagent_token_budget:
-                run.queue_reason = "Session subagent token budget reached."
+            used_tokens = sum(candidate.used_tokens for candidate in self._runs.values())
+            limit = self.config.subagent_token_budget
+            if used_tokens >= limit:
+                self._finish_queued(
+                    run,
+                    f"Session subagent token budget reached ({used_tokens:,} used, {limit:,} limit).",
+                    blocked=True,
+                )
                 continue
             if len(self._workers) >= self.config.subagent_max_active:
                 run.queue_reason = "Waiting for a worker slot."
@@ -492,10 +498,12 @@ class SubagentRuntime:
                 except RuntimeError:
                     continue
 
-    def _finish_queued(self, run: SubagentRun, reason: str) -> None:
+    def _finish_queued(self, run: SubagentRun, reason: str, *, blocked: bool = False) -> None:
         self._pending.pop(run.run_id)
-        run.status = "cancelled"
-        run.termination = "cancelled"
+        run.status = "blocked" if blocked else "cancelled"
+        run.termination = "token_budget" if blocked else "cancelled"
+        if blocked:
+            run.error = reason
         run.finished_at = _utcnow().isoformat()
         run.queue_reason = ""
         self._set_activity(run, reason)
@@ -571,9 +579,6 @@ class SubagentRuntime:
                 if phase == "agent_error":
                     err = str(update.get("error") or "").strip()
                     self._set_activity(run, err or "Specialist failed.")
-                    return
-                if phase == "agent_end":
-                    self._set_activity(run, "Specialist finished.")
                     return
                 if phase == "retrying":
                     attempt = int(update.get("attempt") or 0)
@@ -1095,7 +1100,7 @@ class SubagentRuntime:
 
     def collect_handoffs(self) -> list[dict[str, Any]]:
         results = []
-        for run in self.list_runs(statuses={"completed", "failed", "timeout", "cancelled", "interrupted"}):
+        for run in self.list_runs(statuses={"completed", "failed", "timeout", "cancelled", "interrupted", "blocked"}):
             if run.handoff_delivered or run.run_id in self._completions:
                 continue
             results.append({
@@ -1182,6 +1187,7 @@ class SubagentRuntime:
         return {
             "completed_run_ids": done_ids,
             "pending_run_ids": pending_ids,
+            "blocked_run_ids": [rid for rid in done_ids if self._runs[rid].status == "blocked"],
             "runs": runs,
         }
 
@@ -1261,6 +1267,18 @@ class SubagentRuntime:
                     for entry in run.instructions:
                         if entry["status"] == "queued":
                             entry["status"] = "undelivered"
+                elif run.status == "completed" and is_raw_tool_call_handoff(
+                    run.summary, run.findings, run.actions,
+                ):
+                    run.status = "failed"
+                    run.termination = "handoff_failed"
+                    run.error = HANDOFF_FAILURE
+                    run.current_activity = HANDOFF_FAILURE
+                    run.activity_history = [
+                        entry for entry in run.activity_history
+                        if entry.get("message") not in (run.summary, "Specialist finished.")
+                    ]
+                    run.summary = ""
                 self._runs[run.run_id] = run
                 if run.run_id.startswith("subrun_"):
                     try:

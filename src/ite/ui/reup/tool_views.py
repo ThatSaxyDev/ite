@@ -1389,9 +1389,12 @@ def render_subagent_runtime_payload(
     completed = md.get("completed_run_ids")
     pending = md.get("pending_run_ids")
     cancelled = md.get("cancelled_run_ids")
+    blocked = md.get("blocked_run_ids")
     notes: list[str] = []
     if isinstance(completed, list):
-        notes.append(f"completed={len(completed)}")
+        notes.append(f"completed={len(completed) - (len(blocked) if isinstance(blocked, list) else 0)}")
+    if isinstance(blocked, list) and blocked:
+        notes.append(f"blocked={len(blocked)}")
     if isinstance(pending, list):
         notes.append(f"pending={len(pending)}")
     if isinstance(cancelled, list):

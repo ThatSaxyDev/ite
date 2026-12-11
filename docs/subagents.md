@@ -31,10 +31,10 @@ Tune these settings using iTE configuration.
 subagent_delegation = "automatic"
 subagent_max_active = 4
 subagent_max_writers = 2
-subagent_token_budget = 500000
+subagent_token_budget = 2000000
 ```
 
-With `explicit`, ask the main agent to delegate. With `off`, existing work stays visible and controllable. The token budget uses provider-reported usage to gate further dispatch.
+With `explicit`, ask the main agent to delegate. With `off`, existing work stays visible and controllable. The default session budget is 2 million provider-reported tokens across subagents. When it is reached, assignments awaiting dispatch are marked **Blocked** and active assignments can finish. iTE Cloud bundled usage limits are enforced separately.
 
 ## Profiles
 

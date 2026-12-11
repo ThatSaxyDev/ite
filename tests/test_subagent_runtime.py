@@ -1,6 +1,7 @@
 import asyncio
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -38,6 +39,44 @@ class SubagentRuntimeToolTests(unittest.IsolatedAsyncioTestCase):
     async def _cleanup_tempdir(self) -> None:
         await self.runtime.shutdown()
         self._td.cleanup()
+
+    async def test_budget_blocks_waiting_work_without_cancelling_active_worker(self) -> None:
+        self.config.subagent_token_budget = 1_000
+        self.config.subagent_max_active = 1
+        release = threading.Event()
+        tool = self.registry.get("subagent_codebase_investigator")
+        assert tool is not None
+
+        async def worker(invocation, progress_callback=None):
+            await asyncio.to_thread(release.wait)
+            await progress_callback({"phase": "usage", "tokens": 1_200})
+            return ToolResult.success_result("Done")
+
+        tool._execute_with_progress = worker  # type: ignore[method-assign]
+
+        async def spawn(goal):
+            return (await self.runtime.spawn(
+                subagent="codebase_investigator", goal=goal, parent_tool_call_id=None,
+            ))[0]
+
+        try:
+            active = await spawn("First task")
+            queued = await spawn("Follow-up task")
+            self.assertEqual(queued.status, "queued")
+        finally:
+            release.set()
+
+        result = await self.runtime.wait(
+            run_ids=[active.run_id, queued.run_id], timeout_seconds=2, return_when="all_completed",
+        )
+        self.assertEqual(active.status, "completed")
+        self.assertEqual(result["blocked_run_ids"], [queued.run_id])
+        self.assertEqual(result["pending_run_ids"], [])
+        self.assertEqual(queued.status, "blocked")
+        self.assertEqual(queued.termination, "token_budget")
+        self.assertIsNone(queued.started_at)
+        self.assertIn("1,200 used, 1,000 limit", queued.current_activity)
+        self.assertEqual((await spawn("Another follow-up")).status, "blocked")
 
     async def test_spawn_wait_and_list_subagents(self) -> None:
         tool = self.registry.get("subagent_codebase_investigator")

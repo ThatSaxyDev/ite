@@ -132,7 +132,7 @@ The effective grant is the intersection of current session policy, profile capab
 
 A worktree isolates the checkout and shares Git metadata with the repository. Shell and integrations can run with the user's operating-system permissions today. Start delegated writes with scoped file tools and reserve Git administration and integration for the parent. Automatic delegated execution that can write files requires an executor that enforces filesystem and process boundaries, including for verification commands and hooks. Until that executor is available, the parent can run checks through the existing approval path and attach observed results. [Unified permissions](permissions.md)
 
-Set a per-session token budget and per-attempt deadlines. Charge retries against the original assignment budget. Attribute model usage to each assignment when the provider reports it. Report deadline expiry, cancellation, and provider failures separately from incomplete or blocked assignments.
+Default to a configurable session budget of 2 million subagent tokens and enforce per-attempt deadlines. Charge provider-reported usage, including retries, to the assignment. At the session limit, block further dispatch and let active assignments finish. Release waits for blocked assignments and report the budget alongside their status. Report deadline expiry, cancellation, and provider failures separately.
 
 ## Concurrency and scheduling
 

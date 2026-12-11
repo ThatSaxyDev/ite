@@ -1463,15 +1463,10 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
         if self._hydrating_from_snapshot:
             return
         conversation = self.query_one("#conversation", VerticalScroll)
-        if self._activity_widget is None:
-            return
-        children = list(conversation.children)
-        if children and children[-1] is not self._activity_widget:
-            try:
-                await self._activity_widget.remove()
-                await conversation.mount(self._activity_widget)
-            except Exception:
-                pass
+        indicator = self._activity_widget
+        children = conversation.children
+        if indicator is not None and indicator.parent is conversation and children[-1] is not indicator:
+            conversation.move_child(indicator, after=children[-1])
 
     async def _dedupe_activity_indicators(
         self, conversation: VerticalScroll | None = None
@@ -1608,10 +1603,11 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
                 return
             timing = self._run_state().timing
             label = (
-                f"Receiving response · round {timing.model_rounds}"
+                "Receiving response"
                 if timing is not None and timing.model_rounds
                 else self._progress_state_label()
             )
+            self._top_state_text = label
             self.run_worker(
                 self._show_activity_indicator(label, version),
                 exclusive=False,
@@ -1633,8 +1629,11 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
         )
         timing = self._run_state().timing
         if timing is not None:
-            elapsed = format_turn_duration(time.monotonic() - timing.started_at)
-            content.append(f" · {elapsed}", style=styles["muted"])
+            elapsed = time.monotonic() - timing.started_at
+            content.append(
+                f" · {format_turn_duration(elapsed)} · {timing.output_rate_label(elapsed)}",
+                style=styles["muted"],
+            )
         return content
 
 

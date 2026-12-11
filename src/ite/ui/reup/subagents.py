@@ -23,6 +23,8 @@ def activity(run: SubagentRun) -> str:
         return run.queue_reason or "Waiting to start"
     if run.status == "stopping":
         return "Waiting for the worker to stop"
+    if run.termination == "handoff_failed":
+        return run.error or run.current_activity
     if run.review_evidence_note:
         return run.review_evidence_note
     if run.proposal:
@@ -84,6 +86,8 @@ def role_label(run: SubagentRun) -> str:
 
 
 def status_label(run: SubagentRun) -> str:
+    if run.termination == "handoff_failed":
+        return "Handoff failed"
     if run.status == "completed" and run.review_evidence_note:
         return "Insufficient evidence"
     return {"completed": "Finished", "cancelled": "Stopped", "timeout": "Timed out"}.get(
@@ -93,7 +97,7 @@ def status_label(run: SubagentRun) -> str:
 
 def status_counts(runs: list[SubagentRun]) -> str:
     counts = Counter(status_label(run).lower() for run in runs)
-    order = ("running", "queued", "stopping", "insufficient evidence", "finished", "failed", "timed out", "stopped", "interrupted")
+    order = ("running", "queued", "blocked", "stopping", "insufficient evidence", "handoff failed", "finished", "failed", "timed out", "stopped", "interrupted")
     return " · ".join(f"{counts[status]} {status}" for status in order if counts[status])
 
 
@@ -169,7 +173,7 @@ class DelegationGroup(Static, can_focus=True):
             body.append("\n" + role, style="bold")
             state_style = {
                 "running": "agent-active", "stopping": "agent-active",
-                "failed": "agent-failed", "timeout": "agent-failed",
+                "failed": "agent-failed", "timeout": "agent-failed", "blocked": "agent-failed",
             }.get(run.status, "agent-muted")
             if run.review_evidence_note:
                 state_style = "agent-failed"
@@ -273,7 +277,7 @@ class AgentsScreen(ModalScreen[None]):
             marker = "› " if run.run_id == self.selected else "  "
             row = Text(marker + title, no_wrap=True, overflow="ellipsis")
             row.stylize("bold")
-            needs_attention = run.review_evidence_note or run.status in {"failed", "timeout"}
+            needs_attention = run.review_evidence_note or run.status in {"failed", "timeout", "blocked"}
             row.append(
                 ("  ·  " if compact else "\n  ") + status_label(run),
                 style=warning if needs_attention else muted,
@@ -303,7 +307,7 @@ class AgentsScreen(ModalScreen[None]):
         if run:
             label = Text(role_label(run), no_wrap=True, overflow="ellipsis")
             label.stylize("bold")
-            needs_attention = run.review_evidence_note or run.status in {"failed", "timeout"}
+            needs_attention = run.review_evidence_note or run.status in {"failed", "timeout", "blocked"}
             label.append(f"  ·  {status_label(run)}", style=warning if needs_attention else muted)
             if label != self._heading:
                 self._heading = label
