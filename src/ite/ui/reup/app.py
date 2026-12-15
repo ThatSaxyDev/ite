@@ -1617,21 +1617,24 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
 
     def _render_activity_indicator_text(self, label: str) -> Text:
         styles = self._render_styles()
-        frame = self._top_spinner_frames[
-            self._top_spinner_index % len(self._top_spinner_frames)
-        ]
-        content = Text()
-        content.append(frame, style=f"bold {styles['success']}")
-        content.append(" ")
-        content.append(
-            (label or "Thinking").strip().title() or "Thinking",
-            style=f"bold {styles['fg']}",
-        )
         timing = self._run_state().timing
+        receiving = (label or "").strip().lower() == "receiving response"
+        content = Text()
+        if not (receiving and timing is not None):
+            frame = self._top_spinner_frames[
+                self._top_spinner_index % len(self._top_spinner_frames)
+            ]
+            content.append(frame, style=f"bold {styles['success']}")
+            content.append(" ")
+            content.append(
+                (label or "Thinking").strip().title() or "Thinking",
+                style=f"bold {styles['fg']}",
+            )
         if timing is not None:
             elapsed = time.monotonic() - timing.started_at
+            prefix = " · " if content.plain else ""
             content.append(
-                f" · {format_turn_duration(elapsed)} · {timing.output_rate_label(elapsed)}",
+                f"{prefix}{format_turn_duration(elapsed)} · {timing.output_rate_label(elapsed)}",
                 style=styles["muted"],
             )
         return content

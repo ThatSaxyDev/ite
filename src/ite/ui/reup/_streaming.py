@@ -2561,24 +2561,9 @@ class StreamingMixin:
                     payload=payload,
                     success=success,
                     exit_code=exit_code,
-                    max_lines=12,
                 )
             )
             if isinstance(card, ShellToolCard):
-                _, _, _, full_body = self._build_shell_session_card_sections(
-                    name=name,
-                    arguments=args,
-                    metadata=shell_md,
-                    payload=payload,
-                    success=success,
-                    exit_code=exit_code,
-                )
-                card.set_shell_expandable_content(
-                    header=header,
-                    compact_body=body,
-                    full_body=full_body,
-                    truncated=True,
-                )
                 card.set_shell_sections(
                     header=header,
                     command=command_block,
