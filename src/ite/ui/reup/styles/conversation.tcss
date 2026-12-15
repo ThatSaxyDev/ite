@@ -73,8 +73,9 @@
     min-height: 1;
     margin-left: 8;
     margin-right: 2;
-    padding: 1 1;
-    background: $panel;
+    padding: 0 1;
+    background: transparent;
+    border: heavy $primary-muted;
     color: $foreground;
     text-align: right;
     content-align: right middle;
@@ -841,24 +842,38 @@
     margin-bottom: 1;
 }
 
-.block.shell-card {
-    background: $surface;
-    padding: 1 2;
+.block.tool.shell-card {
+    background: transparent;
+    border: none;
+    padding: 0;
     margin-top: 0;
-    margin-bottom: 2;
+    margin-bottom: 1;
     layout: vertical;
     height: auto;
     min-height: 0;
 }
 
+.block.tool.shell-card:focus {
+    border: none;
+}
+
 .block.tool.running.shell-card {
-    min-height: 12;
+    min-height: 4;
+    max-height: 18;
 }
 
 .shell-card-header {
-    color: $text-primary;
-    text-style: bold;
+    display: none;
+}
+
+.shell-card-command {
+    height: auto;
+}
+
+.shell-card-meta {
+    height: auto;
     margin-bottom: 1;
+    color: $foreground-muted;
 }
 
 .shell-card-scroll {
@@ -866,10 +881,11 @@
     max-height: 18;
     min-height: 0;
     overflow-y: auto;
+    overflow-x: hidden;
 }
 
 .block.tool.running.shell-card .shell-card-scroll {
-    min-height: 8;
+    min-height: 4;
 }
 
 /* Streaming command card scrollable body */
@@ -920,6 +936,8 @@
 
 .shell-card-body {
     color: $foreground;
+    width: 1fr;
+    min-width: 0;
 }
 
 .card-body {

@@ -97,13 +97,15 @@ from .tool_views import (
     render_mcp_start_payload,
     render_numbered_unified_diff,
     render_shell_command_line,
+    indent_shell_block,
+    render_shell_meta_row,
+    shell_command_indent,
     render_shell_result_payload,
     render_shell_running_card,
     render_skills_payload,
     render_subagent_metrics_payload,
     render_subagent_payload,
     render_subagent_runtime_payload,
-    render_terminal_snapshot_payload,
     render_text_payload,
     render_todo_payload,
     shell_session_state,
@@ -351,7 +353,8 @@ class StreamingMixin:
         content_width = (
             max(cell_len(line) for line in lines if line) if any(lines) else 0
         )
-        return max(12, min(max_width, content_width + 2))
+        # 2 border cells + 2 padding cells (padding: 0 1) around the text.
+        return max(12, min(max_width, content_width + 4))
 
 
     async def add_user_message(self, message: str) -> None:
@@ -1609,7 +1612,7 @@ class StreamingMixin:
         success: bool,
     ) -> tuple[str, str]:
         if not success:
-            return "❌", f"bold {self._style('error')}"
+            return "✗", f"bold {self._style('error')}"
         state = shell_session_state(metadata)
         if state == "command_running":
             return "⌛", f"bold {self._style('primary')}"
@@ -1618,8 +1621,8 @@ class StreamingMixin:
         if state == "stopped":
             return "⏹", f"bold {self._style('muted')}"
         if state == "exited":
-            return "▫️", f"bold {self._style('secondary')}"
-        return "▫️", f"bold {self._style('secondary')}"
+            return "✓", f"bold {self._style('success')}"
+        return "✓", f"bold {self._style('success')}"
 
 
     def _tool_completion_icon_and_style(
@@ -1746,6 +1749,82 @@ class StreamingMixin:
         return detail in required_errors.get(tool_name, set())
 
 
+    def _build_shell_session_card_sections(
+        self,
+        *,
+        name: str,
+        arguments: dict[str, Any],
+        metadata: dict[str, Any],
+        payload: str,
+        success: bool,
+        exit_code: int | None,
+        animate_running: bool = False,
+        detect: bool = True,
+        max_lines: int | None = None,
+    ) -> tuple[Text, Any, Any, Group]:
+        md = metadata if isinstance(metadata, dict) else {}
+        icon, title_style = self._shell_card_icon_and_style(md, success=success)
+        running_suffix = ""
+        if animate_running and md.get("running") is True:
+            running_suffix = self._shell_status_suffix()
+
+        command_block: Any = Text("")
+        command = (
+            md.get("last_input")
+            or arguments.get("input")
+            or arguments.get("command")
+            or md.get("command")
+        )
+        if isinstance(command, str) and command.strip():
+            shell_cwd = (
+                md.get("cwd") if isinstance(md.get("cwd"), str) else arguments.get("cwd")
+            )
+            command_block = render_shell_command_line(
+                command.strip(),
+                cwd=self.config.cwd,
+                shell_cwd=shell_cwd if isinstance(shell_cwd, str) else None,
+                icon=f"{icon} ",
+                icon_style=title_style,
+                theme_variables=self._theme_tokens(),
+            )
+
+        meta_block = Group(
+            Text(""),
+            indent_shell_block(
+                render_shell_meta_row(
+                    md, exit_code=exit_code, theme_variables=self._theme_tokens()
+                ),
+                width=shell_command_indent(icon=f"{icon} "),
+            ),
+        )
+
+        display_payload = (
+            payload
+            if (
+                name in {"shell", "shell_poll", "shell_stop"}
+                or not success
+                or md.get("running") is True
+            )
+            else ""
+        )
+        body_blocks = render_shell_result_payload(
+            payload=display_payload,
+            metadata=md,
+            exit_code=exit_code,
+            running_suffix=running_suffix,
+            theme_variables=self._theme_tokens(),
+            detect=detect,
+            max_lines=max_lines,
+            syntax_theme=self._syntax_theme_name(),
+            include_meta=False,
+        )
+
+        header = Text()
+        header.append(icon, style=title_style)
+        header.append("  ")
+        header.append("Shell", style=title_style)
+        return header, command_block, meta_block, Group(*body_blocks)
+
     def _build_shell_session_card_content(
         self,
         *,
@@ -1756,81 +1835,21 @@ class StreamingMixin:
         success: bool,
         exit_code: int | None,
         animate_running: bool = False,
+        detect: bool = True,
+        max_lines: int | None = None,
     ) -> tuple[Text, Group]:
-        styles = self._render_styles()
-        md = metadata if isinstance(metadata, dict) else {}
-        icon, title_style = self._shell_card_icon_and_style(md, success=success)
-        running_suffix = ""
-        if animate_running and md.get("running") is True:
-            running_suffix = self._shell_status_suffix()
-
-        blocks: list[Any] = []
-        command = (
-            md.get("last_input")
-            or arguments.get("input")
-            or arguments.get("command")
-            or md.get("command")
+        header, command_block, meta_block, body = self._build_shell_session_card_sections(
+            name=name,
+            arguments=arguments,
+            metadata=metadata,
+            payload=payload,
+            success=success,
+            exit_code=exit_code,
+            animate_running=animate_running,
+            detect=detect,
+            max_lines=max_lines,
         )
-        if isinstance(command, str) and command.strip():
-            blocks.append(
-                render_shell_command_line(
-                    command.strip(),
-                    cwd=self.config.cwd,
-                    shell_cwd=md.get("cwd") if isinstance(md.get("cwd"), str) else None,
-                    theme_variables=self._theme_tokens(),
-                )
-            )
-        display_payload = (
-            payload
-            if (
-                name in {"shell", "shell_poll", "shell_stop"}
-                or not success
-                or md.get("running") is True
-            )
-            else ""
-        )
-        summary = Text()
-        session_id = str(md.get("session_id") or "").strip()
-        if session_id:
-            summary.append(session_id, style=self._style("muted"))
-        status_state = shell_session_state(md)
-        if isinstance(md.get("running"), bool) or md.get("status"):
-            if summary.plain:
-                summary.append("  •  ", style=self._style("disabled"))
-            status_label, status_style = status_state, self._style("muted")
-            if status_state == "command_running":
-                status_label = "command running" + running_suffix
-                status_style = self._style("primary")
-            elif status_state == "idle":
-                status_label = "idle"
-                status_style = self._style("muted")
-            elif status_label == "exited":
-                status_style = self._style("muted")
-            summary.append(status_label.replace("_", " "), style=status_style)
-        if exit_code is not None:
-            if summary.plain:
-                summary.append("  •  ", style=self._style("disabled"))
-            summary.append(f"exit {exit_code}", style=self._style("muted"))
-        if md.get("timed_out"):
-            if summary.plain:
-                summary.append("  •  ", style=self._style("disabled"))
-            summary.append("timed out", style=self._style("warning"))
-        if summary.plain:
-            blocks.append(summary)
-        blocks.append(
-            render_terminal_snapshot_payload(
-                display_payload,
-                tone="stdout" if success else "stderr",
-                max_lines=None,
-                max_chars=64000,
-                theme_variables=self._theme_tokens(),
-            )
-        )
-
-        header = Text()
-        header.append(icon, style=title_style)
-        header.append("  ")
-        header.append("Shell", style=title_style)
+        blocks: list[Any] = [command_block, meta_block, body]
         return header, Group(*blocks)
 
 
@@ -1885,7 +1904,7 @@ class StreamingMixin:
             exit_code=exit_code,
         )
         self._live_shell_call_state[call_id] = state
-        header, body = self._build_shell_session_card_content(
+        header, command_block, meta_block, body = self._build_shell_session_card_sections(
             name=name,
             arguments=args,
             metadata=md,
@@ -1893,11 +1912,14 @@ class StreamingMixin:
             success=True,
             exit_code=exit_code,
             animate_running=True,
+            detect=False,
         )
         if isinstance(card, ShellToolCard):
-            card.set_shell_content(header=header, body=body)
+            card.set_shell_sections(
+                header=header, command=command_block, meta=meta_block, body=body
+            )
         else:
-            card.update(Group(header, body))
+            card.update(Group(header, command_block, meta_block, body))
 
         is_awaiting_shell_input = self._active_shell_input_call_id() is not None
         if is_awaiting_shell_input:
@@ -2372,16 +2394,20 @@ class StreamingMixin:
         if name == "shell":
             self._run_state().running_shell_call_ids.add(call_id)
             if isinstance(card, ShellToolCard):
-                header, body = self._build_shell_session_card_content(
-                    name=name,
-                    arguments=arguments,
-                    metadata={"running": True, "status": "command_running"},
-                    payload="",
-                    success=True,
-                    exit_code=None,
-                    animate_running=True,
+                header, command_block, meta_block, body = (
+                    self._build_shell_session_card_sections(
+                        name=name,
+                        arguments=arguments,
+                        metadata={"running": True, "status": "command_running"},
+                        payload="",
+                        success=True,
+                        exit_code=None,
+                        animate_running=True,
+                    )
                 )
-                card.set_shell_content(header=header, body=body)
+                card.set_shell_sections(
+                    header=header, command=command_block, meta=meta_block, body=body
+                )
             else:
                 card.update(
                     render_shell_running_card(
@@ -2525,18 +2551,42 @@ class StreamingMixin:
             shell_md = dict(md)
             shell_md.setdefault("running", False)
             shell_md.setdefault("status", "exited" if success else "failed")
-            header, body = self._build_shell_session_card_content(
-                name=name,
-                arguments=args,
-                metadata=shell_md,
-                payload=payload,
-                success=success,
-                exit_code=exit_code,
+            if truncated:
+                shell_md.setdefault("truncated", True)
+            header, command_block, meta_block, body = (
+                self._build_shell_session_card_sections(
+                    name=name,
+                    arguments=args,
+                    metadata=shell_md,
+                    payload=payload,
+                    success=success,
+                    exit_code=exit_code,
+                    max_lines=12,
+                )
             )
             if isinstance(card, ShellToolCard):
-                card.set_shell_content(header=header, body=body)
+                _, _, _, full_body = self._build_shell_session_card_sections(
+                    name=name,
+                    arguments=args,
+                    metadata=shell_md,
+                    payload=payload,
+                    success=success,
+                    exit_code=exit_code,
+                )
+                card.set_shell_expandable_content(
+                    header=header,
+                    compact_body=body,
+                    full_body=full_body,
+                    truncated=True,
+                )
+                card.set_shell_sections(
+                    header=header,
+                    command=command_block,
+                    meta=meta_block,
+                    body=body,
+                )
             else:
-                card.update(Group(header, body))
+                card.update(Group(header, command_block, meta_block, body))
             card.remove_class("running")
             if success:
                 card.add_class("success")
@@ -2546,7 +2596,6 @@ class StreamingMixin:
                 await self._pin_activity_indicator_to_end()
             return
 
-        styles = self._render_styles()
         blocks: list[Any] = []
         full_blocks: list[Any] = []
         local_truncated = False
@@ -2561,7 +2610,7 @@ class StreamingMixin:
             payload = ""
 
         if name == "read_file" and success:
-            blocks.append(Text(narrative, style=self._style("secondary")))
+            blocks.append(Text(narrative, style=self._style("muted")))
             extracted = extract_read_file_code(payload) if primary_path else None
             if primary_path and extracted is not None:
                 start_line, code = extracted
@@ -2901,6 +2950,7 @@ class StreamingMixin:
                     metadata=md,
                     exit_code=exit_code,
                     theme_variables=self._theme_tokens(),
+                    syntax_theme=self._syntax_theme_name(),
                 )
             )
             if was_truncated:
@@ -2910,6 +2960,7 @@ class StreamingMixin:
                         metadata=md,
                         exit_code=exit_code,
                         theme_variables=self._theme_tokens(),
+                        syntax_theme=self._syntax_theme_name(),
                     )
                 )
         elif name == "web_search" and success:

@@ -990,31 +990,46 @@ class ThreadsMixin:
             if card is not None:
                 live_state = self._live_shell_call_state.get(call_id)
                 if live_state is not None:
-                    header, body = self._build_shell_session_card_content(
-                        name=live_state.name,
-                        arguments=live_state.arguments,
-                        metadata=live_state.metadata,
-                        payload=live_state.payload,
-                        success=live_state.success,
-                        exit_code=live_state.exit_code,
-                        animate_running=True,
+                    header, command_block, meta_block, body = (
+                        self._build_shell_session_card_sections(
+                            name=live_state.name,
+                            arguments=live_state.arguments,
+                            metadata=live_state.metadata,
+                            payload=live_state.payload,
+                            success=live_state.success,
+                            exit_code=live_state.exit_code,
+                            animate_running=True,
+                            detect=False,
+                        )
                     )
                     if isinstance(card, ShellToolCard):
-                        card.set_shell_content(header=header, body=body)
+                        card.set_shell_sections(
+                            header=header,
+                            command=command_block,
+                            meta=meta_block,
+                            body=body,
+                        )
                     else:
-                        card.update(Group(header, body))
+                        card.update(Group(header, command_block, meta_block, body))
                 else:
                     if isinstance(card, ShellToolCard):
-                        header, body = self._build_shell_session_card_content(
-                            name="shell",
-                            arguments=args,
-                            metadata={"running": True, "status": "command_running"},
-                            payload="",
-                            success=True,
-                            exit_code=None,
-                            animate_running=True,
+                        header, command_block, meta_block, body = (
+                            self._build_shell_session_card_sections(
+                                name="shell",
+                                arguments=args,
+                                metadata={"running": True, "status": "command_running"},
+                                payload="",
+                                success=True,
+                                exit_code=None,
+                                animate_running=True,
+                            )
                         )
-                        card.set_shell_content(header=header, body=body)
+                        card.set_shell_sections(
+                            header=header,
+                            command=command_block,
+                            meta=meta_block,
+                            body=body,
+                        )
                     else:
                         card.update(
                             render_shell_running_card(

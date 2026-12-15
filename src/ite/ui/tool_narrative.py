@@ -301,8 +301,10 @@ def describe_tool_activity(
             shown_end = metadata.get("shown_end")
             total = metadata.get("total_lines")
             if all(isinstance(x, int) for x in [shown_start, shown_end, total]):
-                prefix = "Completed reading" if success else "Failed to read"
-                return f"{prefix} {path} (lines {shown_start}-{shown_end} of {total})."
+                prefix = "" if success else "Failed to read "
+                return (
+                    f"{prefix}{path} (lines {shown_start}-{shown_end} of {total})."
+                )
         offset = args.get("offset", 1)
         limit = args.get("limit")
         if isinstance(limit, int):
@@ -310,12 +312,12 @@ def describe_tool_activity(
             if stage == "start":
                 return f"Reading {path} from line {offset} to {end_line}."
             if success:
-                return f"Completed reading {path} from line {offset} to {end_line}."
+                return f"{path} from line {offset} to {end_line}."
             return f"Failed to read {path} from line {offset} to {end_line}."
         if stage == "start":
             return f"Reading {path}."
         if success:
-            return f"Completed reading {path}."
+            return f"{path}."
         return f"Failed to read {path}."
 
     if name == "goal_outcome":

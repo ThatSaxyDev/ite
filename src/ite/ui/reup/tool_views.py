@@ -5,13 +5,16 @@ import os
 import re
 import subprocess
 import platform
+from dataclasses import dataclass
 from datetime import datetime
 from datetime import timezone
 from pathlib import Path
 from typing import Any
 
+from rich import box
 from rich.console import Group
 from rich.markdown import Markdown as RichMarkdown
+from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
@@ -95,6 +98,20 @@ def _prefer_darker_text(color: str, fallback: str, *, threshold: float) -> str:
     if luminance is None:
         return fallback
     return fallback if luminance > threshold else color
+
+
+def _blend_toward(color: str, target: str, ratio: float) -> str:
+    """Blend ``color`` toward ``target``; ratio 0 keeps color, 1 gives target."""
+    source_rgb = _hex_rgb(color)
+    target_rgb = _hex_rgb(target)
+    if source_rgb is None or target_rgb is None:
+        return color
+    ratio = max(0.0, min(1.0, ratio))
+    blended = tuple(
+        round(source * (1 - ratio) + destination * ratio)
+        for source, destination in zip(source_rgb, target_rgb)
+    )
+    return "#{:02x}{:02x}{:02x}".format(*blended)
 
 
 def is_light_background(theme_variables: dict[str, str] | None = None) -> bool:
@@ -1468,6 +1485,17 @@ _SHELL_STDERR_MARKER_RE = re.compile(r"(?:^|\n)\s*--- STDERR ---\s*\n", re.MULTI
 _TERMINAL_CLEAR_RE = re.compile(r"\x1b\[(?:2K|K)")
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _PROGRESS_LINE_RE = re.compile(r"^\s*\d{1,3}%\s")
+_TRACEBACK_HEAD_RE = re.compile(r"^Traceback \(most recent call last\):", re.MULTILINE)
+
+
+@dataclass
+class ShellPayloadView:
+    stdout: str
+    stderr: str
+    kind: str
+    truncated: bool
+    total_lines: int
+    stderr_bytes: int
 
 
 def split_shell_payload(payload: str) -> tuple[str, str]:
@@ -1575,11 +1603,128 @@ def collapse_terminal_rewrites(text: str) -> str:
     return "\n".join(compacted_lines).strip()
 
 
+def detect_shell_content_kind(text: str) -> str:
+    stripped = text.strip()
+    if not stripped:
+        return "text"
+    if "\x1b" in stripped:
+        return "ansi"
+    if _TRACEBACK_HEAD_RE.search(stripped):
+        return "traceback"
+    if (
+        (stripped.startswith("{") and stripped.endswith("}"))
+        or (stripped.startswith("[") and stripped.endswith("]"))
+    ):
+        try:
+            json.loads(stripped)
+        except ValueError:
+            pass
+        else:
+            return "json"
+    lines = [line for line in stripped.splitlines() if line.strip()]
+    if len(lines) >= 3:
+        spaced = sum(1 for line in lines if re.search(r"\S\s{2,}\S", line))
+        if spaced >= max(3, len(lines) * 0.6):
+            return "table"
+    return "text"
+
+
+def parse_shell_payload(
+    payload: str,
+    metadata: dict[str, Any] | None,
+    *,
+    detect: bool = True,
+) -> ShellPayloadView:
+    md = metadata if isinstance(metadata, dict) else {}
+    stdout_text, stderr_text = split_shell_payload(payload)
+    stderr_bytes = md.get("stderr_bytes")
+    kind = "text"
+    if detect:
+        kind = detect_shell_content_kind(stdout_text or stderr_text)
+    total_lines = len((stdout_text or stderr_text).splitlines())
+    return ShellPayloadView(
+        stdout=stdout_text,
+        stderr=stderr_text,
+        kind=kind,
+        truncated=bool(md.get("truncated")),
+        total_lines=total_lines,
+        stderr_bytes=stderr_bytes if isinstance(stderr_bytes, int) else 0,
+    )
+
+
+def _collapse_long_json_strings(node: Any, *, limit: int = 120) -> Any:
+    if isinstance(node, str):
+        if len(node) > limit:
+            return f"{node[:limit]}…({len(node)} chars)"
+        return node
+    if isinstance(node, list):
+        return [_collapse_long_json_strings(item, limit=limit) for item in node]
+    if isinstance(node, dict):
+        return {
+            key: _collapse_long_json_strings(value, limit=limit)
+            for key, value in node.items()
+        }
+    return node
+
+
+def render_shell_json(
+    text: str,
+    *,
+    syntax_theme: str = "textual-dark",
+    theme_variables: dict[str, str] | None = None,
+) -> Any:
+    stripped = text.strip()
+    try:
+        payload = json.loads(stripped)
+    except ValueError:
+        return None
+    collapsed = _collapse_long_json_strings(payload)
+    return Syntax(
+        json.dumps(collapsed, indent=2, ensure_ascii=False),
+        "json",
+        theme=normalize_syntax_theme(syntax_theme),
+        word_wrap=True,
+        background_color=syntax_background_color(theme_variables),
+    )
+
+
+def render_shell_traceback(
+    text: str,
+    *,
+    theme_variables: dict[str, str] | None = None,
+) -> Text:
+    palette = render_palette(theme_variables)
+    result = Text()
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if index:
+            result.append("\n")
+        if line.startswith("Traceback (most recent call last)"):
+            result.append(line, style=f"bold {palette['error']}")
+        elif line.startswith("  File "):
+            result.append(line, style=palette["muted"])
+        elif line.startswith("    "):
+            result.append(line, style=palette["secondary"])
+        elif re.match(r"^\S.*(Error|Exception|Warning|Interrupt|Exit)\b", line) or (
+            line and not line.startswith((" ", "\t")) and index == len(lines) - 1
+        ):
+            result.append(line, style=f"bold {palette['error']}")
+        else:
+            result.append(line, style=palette["fg"])
+    return result
+
+
+def render_shell_table(text: str) -> Text:
+    return Text(text, no_wrap=True, overflow="crop")
+
+
 def render_terminal_payload(
     text: str,
     *,
     tone: str = "stdout",
     theme_variables: dict[str, str] | None = None,
+    detect: bool = True,
+    syntax_theme: str = "textual-dark",
 ) -> Any:
     palette = render_palette(theme_variables)
     collapsed = collapse_terminal_rewrites(text)
@@ -1587,8 +1732,19 @@ def render_terminal_payload(
         return Text("No output", style=palette["muted"])
     if "\x1b" in collapsed:
         return Text.from_ansi(collapsed)
+    kind = detect_shell_content_kind(collapsed) if detect else "text"
+    if kind == "json":
+        rendered = render_shell_json(
+            collapsed, syntax_theme=syntax_theme, theme_variables=theme_variables
+        )
+        if rendered is not None:
+            return rendered
+    elif kind == "traceback":
+        return render_shell_traceback(collapsed, theme_variables=theme_variables)
+    elif kind == "table":
+        return render_shell_table(collapsed)
     style = palette["fg"] if tone == "stdout" else palette["warning"]
-    return Text(collapsed, style=style)
+    return Text(collapsed, style=style, no_wrap=False, overflow="fold")
 
 
 def render_terminal_snapshot_payload(
@@ -1613,7 +1769,7 @@ def render_terminal_snapshot_payload(
     if "\x1b" in collapsed:
         return Text.from_ansi(collapsed)
     style = palette["fg"] if tone == "stdout" else palette["warning"]
-    return Text(collapsed, style=style)
+    return Text(collapsed, style=style, no_wrap=False, overflow="fold")
 
 
 def shell_session_state(metadata: dict[str, Any] | None) -> str:
@@ -1648,27 +1804,108 @@ def shell_spinner_frame(index: int) -> str:
     return frames[index % len(frames)]
 
 
+def shell_command_indent(icon: str | None) -> int:
+    """Column where command text starts: prompt cells plus one gap cell."""
+    return len(f"{icon or ''}$") + 1
+
+
 def render_shell_command_line(
     command: str,
     *,
     cwd: Path,
     shell_cwd: str | None = None,
+    icon: str | None = None,
+    icon_style: str | None = None,
     theme_variables: dict[str, str] | None = None,
 ) -> Table:
     palette = render_palette(theme_variables)
+    prompt = Text()
+    if icon:
+        prompt.append(icon, style=icon_style or f"bold {palette['primary']}")
+    prompt.append("$", style=f"bold {palette['primary']}")
     table = Table.grid(expand=True)
-    table.add_column(width=2)
+    table.add_column(width=shell_command_indent(icon))
     table.add_column(ratio=1)
-    table.add_row(
-        Text("$", style=f"bold {palette['primary']}"),
-        Text(command.strip() or "(no command)", style=palette["fg"]),
+    command_text = Text(
+        command.strip() or "(no command)",
+        style=f"bold {palette['fg']}",
+        no_wrap=False,
+        overflow="fold",
     )
+    table.add_row(prompt, command_text)
     if isinstance(shell_cwd, str) and shell_cwd.strip():
-        table.add_row(
-            Text(""),
-            Text(f"in {display_path(shell_cwd.strip(), cwd=cwd)}", style=palette["muted"]),
-        )
+        resolved = display_path(shell_cwd.strip(), cwd=cwd)
+        current = display_path(str(cwd), cwd=cwd)
+        if resolved != current:
+            table.add_row(
+                Text(""),
+                Text(f"in {resolved}", style=palette["muted"]),
+            )
     return table
+
+
+def indent_shell_block(renderable: Any, *, width: int = 2) -> Any:
+    table = Table.grid(expand=True)
+    table.add_column(width=width)
+    table.add_column(ratio=1)
+    table.add_row(Text(""), renderable)
+    return table
+
+
+def render_shell_meta_row(
+    metadata: dict[str, Any] | None,
+    *,
+    exit_code: int | None,
+    theme_variables: dict[str, str] | None = None,
+) -> Text:
+    palette = render_palette(theme_variables)
+    md = metadata if isinstance(metadata, dict) else {}
+    row = Text()
+    command = str(md.get("command") or "")
+    has_stderr = bool(md.get("has_stderr"))
+
+    def add(part: str, style: str | None = None) -> None:
+        if row.plain:
+            row.append("  •  ", style=palette["disabled"])
+        row.append(part, style=style or palette["muted"])
+
+    session_id = str(md.get("session_id") or "").strip()
+    if session_id:
+        add(session_id)
+    status = str(md.get("status") or "").strip()
+    running = md.get("running")
+    if status or isinstance(running, bool):
+        label, style_key = shell_session_status_label(md)
+        add(label, style=palette.get(style_key, palette["muted"]))
+    if exit_code is not None:
+        if exit_code == 0 and has_stderr:
+            add("exit 0 (stderr present)", style=palette["warning"])
+        elif exit_code == 0:
+            add("exit 0")
+        else:
+            add(f"exit {exit_code}", style=palette["error"])
+        if exit_code == 0 and has_stderr and "|" in command:
+            add("last command in pipeline", style=palette["muted"])
+    duration_ms = md.get("duration_ms")
+    if isinstance(duration_ms, int) and duration_ms >= 0:
+        seconds = duration_ms / 1000
+        add(f"{seconds:.1f}s" if seconds < 60 else f"{seconds / 60:.1f}m")
+    stdout_bytes = md.get("stdout_bytes")
+    stderr_bytes = md.get("stderr_bytes")
+    total_bytes = 0
+    if isinstance(stdout_bytes, int):
+        total_bytes += stdout_bytes
+    if isinstance(stderr_bytes, int):
+        total_bytes += stderr_bytes
+    if total_bytes:
+        add(f"{total_bytes / 1024:.1f} KB" if total_bytes >= 1024 else f"{total_bytes} B")
+    if isinstance(stderr_bytes, int) and stderr_bytes:
+        add(f"{stderr_bytes} B stderr", style=palette["warning"])
+    if md.get("timed_out"):
+        add("timed out", style=palette["warning"])
+    if md.get("truncated"):
+        add("truncated", style=palette["warning"])
+    return row
 
 
 def render_shell_running_card(
@@ -1699,36 +1936,18 @@ def render_shell_result_payload(
     exit_code: int | None,
     running_suffix: str = "",
     theme_variables: dict[str, str] | None = None,
+    detect: bool = True,
+    max_lines: int | None = None,
+    syntax_theme: str = "textual-dark",
+    include_meta: bool = True,
 ) -> list[Any]:
     palette = render_palette(theme_variables)
     md = metadata if isinstance(metadata, dict) else {}
     session_id = str(md.get("session_id") or "").strip()
     has_new_output = bool(md.get("has_new_output"))
     running = md.get("running")
-    stdout_text, stderr_text = split_shell_payload(payload)
+    view = parse_shell_payload(payload, md, detect=detect)
     blocks: list[Any] = []
-
-    summary = Text()
-    if session_id:
-        summary.append(session_id, style=palette["muted"])
-    if isinstance(running, bool) or md.get("status"):
-        if summary.plain:
-            summary.append("  •  ", style=palette["disabled"])
-        status_label, status_style = shell_session_status_label(
-            md,
-            running_suffix=running_suffix,
-        )
-        summary.append(status_label, style=palette.get(status_style, palette["muted"]))
-    if exit_code is not None:
-        if summary.plain:
-            summary.append("  •  ", style=palette["disabled"])
-        summary.append(f"exit {exit_code}", style=palette["muted"])
-    if md.get("timed_out"):
-        if summary.plain:
-            summary.append("  •  ", style=palette["disabled"])
-        summary.append("timed out", style=palette["warning"])
-    if summary.plain:
-        blocks.append(summary)
 
     if not has_new_output and session_id:
         if isinstance(running, bool) and not running:
@@ -1737,16 +1956,88 @@ def render_shell_result_payload(
             blocks.append(Text("No new output yet.", style=palette["muted"]))
         return blocks
 
-    if not stdout_text and not stderr_text:
+    if not view.stdout and not view.stderr:
         blocks.append(Text("No output", style=palette["muted"]))
         return blocks
 
-    if stdout_text and stderr_text:
-        blocks.append(render_terminal_payload(stdout_text, tone="stdout", theme_variables=theme_variables))
+    def indent(renderable: Any) -> Any:
+        return indent_shell_block(renderable)
+
+    if include_meta:
+        summary = render_shell_meta_row(
+            md, exit_code=exit_code, theme_variables=theme_variables
+        )
+        if summary.plain:
+            blocks.append(indent(summary))
+
+    def render_section(text: str, *, tone: str) -> Any:
+        if max_lines is not None:
+            lines = text.splitlines()
+            if len(lines) > max_lines:
+                preview = "\n".join(lines[:max_lines])
+                hidden = len(lines) - max_lines
+                return indent(
+                    render_shell_output_frame(
+                        Group(
+                            render_terminal_payload(
+                                preview,
+                                tone=tone,
+                                theme_variables=theme_variables,
+                                detect=detect,
+                                syntax_theme=syntax_theme,
+                            ),
+                            Text(
+                                f"… +{hidden} lines · [expand]",
+                                style=palette["muted"],
+                            ),
+                        ),
+                        tone=tone,
+                        theme_variables=theme_variables,
+                    )
+                )
+        return indent(
+            render_shell_output_frame(
+                render_terminal_payload(
+                    text,
+                    tone=tone,
+                    theme_variables=theme_variables,
+                    detect=detect,
+                    syntax_theme=syntax_theme,
+                ),
+                tone=tone,
+                theme_variables=theme_variables,
+            )
+        )
+
+    if view.stdout and view.stderr:
+        blocks.append(render_section(view.stdout, tone="stdout"))
         blocks.append(Text("stderr", style=f"bold {palette['warning']}"))
-        blocks.append(render_terminal_payload(stderr_text, tone="stderr", theme_variables=theme_variables))
-    elif stdout_text:
-        blocks.append(render_terminal_payload(stdout_text, tone="stdout", theme_variables=theme_variables))
+        blocks.append(render_section(view.stderr, tone="stderr"))
+    elif view.stdout:
+        blocks.append(render_section(view.stdout, tone="stdout"))
     else:
-        blocks.append(render_terminal_payload(stderr_text, tone="stderr", theme_variables=theme_variables))
+        blocks.append(render_section(view.stderr, tone="stderr"))
     return blocks
+
+
+def render_shell_output_frame(
+    body: Any,
+    *,
+    tone: str = "stdout",
+    theme_variables: dict[str, str] | None = None,
+) -> Any:
+    """Faded rounded outline around shell output only (not command/meta)."""
+    palette = render_palette(theme_variables)
+    if tone == "stdout":
+        # Fade the border most of the way into the background so it reads as
+        # chrome, never as text.
+        border = _blend_toward(palette["border"], palette["background"], 0.72)
+    else:
+        border = _blend_toward(palette["warning"], palette["background"], 0.45)
+    return Panel(
+        body,
+        box=box.ROUNDED,
+        border_style=border,
+        padding=(0, 1),
+        expand=True,
+    )

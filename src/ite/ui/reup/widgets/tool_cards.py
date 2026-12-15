@@ -15,6 +15,12 @@ from textual.widgets import Static
 
 
 class ShellToolCard(Vertical):
+    can_focus = True
+    BINDINGS = [
+        Binding("enter", "toggle_expanded", "Expand output", show=False),
+        Binding("space", "toggle_expanded", "Expand output", show=False),
+    ]
+
     def __init__(
         self,
         *,
@@ -22,16 +28,63 @@ class ShellToolCard(Vertical):
     ) -> None:
         super().__init__(classes=classes)
         self._header = Static(classes="shell-card-header")
+        self._command = Static(classes="shell-card-command")
+        self._meta = Static(classes="shell-card-meta")
         self._body = Static(classes="shell-card-body")
+        self.expanded = False
+        self._compact_body: Any = None
+        self._full_body: Any = None
+        self.truncated = False
 
     def compose(self) -> ComposeResult:
         yield self._header
+        yield self._command
+        yield self._meta
         with VerticalScroll(classes="shell-card-scroll"):
             yield self._body
 
     def set_shell_content(self, *, header: Any, body: Any) -> None:
         self._header.update(header)
         self._body.update(body)
+        if self.is_mounted:
+            self.call_after_refresh(self._scroll_terminal_end)
+
+    def set_shell_sections(
+        self,
+        *,
+        header: Any,
+        command: Any,
+        meta: Any,
+        body: Any,
+    ) -> None:
+        self._header.update(header)
+        self._command.update(command)
+        self._meta.update(meta)
+        self._body.update(body)
+        if self.is_mounted:
+            self.call_after_refresh(self._scroll_terminal_end)
+
+    def set_shell_expandable_content(
+        self,
+        *,
+        header: Any,
+        compact_body: Any,
+        full_body: Any,
+        truncated: bool = True,
+    ) -> None:
+        self._header.update(header)
+        self._compact_body = compact_body
+        self._full_body = full_body
+        self.truncated = truncated
+        self._body.update(full_body if self.expanded else compact_body)
+        if self.is_mounted:
+            self.call_after_refresh(self._scroll_terminal_end)
+
+    def action_toggle_expanded(self) -> None:
+        if not self.truncated or self._full_body is None:
+            return
+        self.expanded = not self.expanded
+        self._body.update(self._full_body if self.expanded else self._compact_body)
         if self.is_mounted:
             self.call_after_refresh(self._scroll_terminal_end)
 

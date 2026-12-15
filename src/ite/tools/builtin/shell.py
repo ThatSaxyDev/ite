@@ -735,6 +735,7 @@ class ShellTool(_ShellCommonTool):
         )
 
     async def execute(self, invocation: ToolInvocation) -> ToolResult:
+        started_at = time.monotonic()
         params = ShellParams(**invocation.params)
         safety = classify_command_safety(params.command)
 
@@ -951,6 +952,7 @@ class ShellTool(_ShellCommonTool):
                     "has_stderr": timeout_has_stderr,
                     "input_capable": False,
                     "awaiting_input": False,
+                    "duration_ms": int((time.monotonic() - started_at) * 1000),
                 },
             )
         finally:
@@ -976,8 +978,6 @@ class ShellTool(_ShellCommonTool):
             final_stderr_bytes = stderr_bytes
             final_has_stdout = has_stdout
             final_has_stderr = has_stderr
-        if exit_code != 0:
-            output = (output + "\n\n" if output else "") + f"Exit code: {exit_code}"
 
         was_truncated = False
         if len(output) > 100 * 1024:
@@ -1001,6 +1001,8 @@ class ShellTool(_ShellCommonTool):
                 "timed_out": False,
                 "input_capable": False,
                 "awaiting_input": False,
+                "exit_code": exit_code,
+                "duration_ms": int((time.monotonic() - started_at) * 1000),
             },
         )
 
