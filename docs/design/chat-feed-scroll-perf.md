@@ -9,13 +9,19 @@ needed. `ConversationScroll` follows layout growth until the user scrolls away.
 Wheel events used to reach both the animated conversation handler and the immediate
 Textual base handler. That doubled travel and cut short the animation. The conversation
 now suppresses the default vertical handler and leaves modified events to Textual.
-Automatic following uses the configured screen rate up to 120 Hz.
+Plain `ite` chooses a refresh rate at startup, before Textual imports its screen timer.
+On macOS it uses the highest maximum frame rate reported by the connected screens.
+Windows uses the desktop refresh rate and X11 uses the fastest active output.
+When detection is unavailable, including over SSH, iTE targets 120 Hz.
+An explicit `TEXTUAL_FPS` still overrides detection. The screen, animator, automatic
+following and visible streaming text use the same target. Actual throughput also
+depends on terminal rendering speed, workload and the display.
 
 Run the headless probe from the project directory with the editable install.
 
 ```sh
 .venv/bin/python scripts/bench_conversation_scroll.py
-TEXTUAL_FPS=120 .venv/bin/python scripts/bench_conversation_scroll.py
+TEXTUAL_FPS=60 .venv/bin/python scripts/bench_conversation_scroll.py
 ```
 
 The probe dispatches one second of wheel input over 150 Markdown messages. Check actual
@@ -32,7 +38,7 @@ their state survives scrolling. Active selections and focused child controls use
 the full layout. The tradeoff is that memory still grows with history.
 
 The first Markdown fragment is sent immediately. Later fragments are grouped
-at up to 60 Hz in view and 10 Hz offscreen, respecting lower Textual limits.
+at the display rate in view and up to 10 Hz offscreen.
 Finishing the stream flushes queued fragments. Hidden running shell cards keep
 the latest cumulative output and update on the existing 150 ms spinner tick.
 Input requests and final tool results still take effect immediately.
@@ -43,7 +49,7 @@ exercise skips cloud bootstrap and never executes the example shell command.
 ```sh
 .venv/bin/python scripts/bench_reup_live.py --sizes 50 150 500 1000
 .venv/bin/python scripts/bench_reup_live.py --sizes 1000 --repeats 3
-TEXTUAL_FPS=120 .venv/bin/python scripts/bench_reup_live.py --terminal
+.venv/bin/python scripts/bench_reup_live.py --terminal
 ```
 
 Each pass sends 90 upward and 30 downward events in one second. With the

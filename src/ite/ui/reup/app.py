@@ -29,7 +29,8 @@ from rich.markdown import Markdown as RichMarkdown
 from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
-from textual import events, on, work
+from textual import constants, events, on, work
+from textual._animator import Animator
 from textual.app import App, ComposeResult, ScreenStackError, SystemCommand
 from textual.binding import Binding
 from textual.command import CommandPalette, DiscoveryHit, Hit, Hits, Provider
@@ -456,6 +457,10 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
 
     def __init__(self, config: Config) -> None:
         super().__init__()
+        # Textual creates a separate 60 Hz animator even on faster screens.
+        # Replace it before startup and keep App.animate bound to the same clock.
+        self._animator = Animator(self, frames_per_second=constants.MAX_FPS)
+        self._animate = self._animator.bind(self)
         self.title = "iTE"
         self.config = config
         self.agent: Agent | None = None

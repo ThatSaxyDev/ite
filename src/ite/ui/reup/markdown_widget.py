@@ -182,7 +182,8 @@ class CopyableMarkdown(Markdown):
         # Leave time for scrolling through history. Finalization always drains
         # the queue immediately, even when the reply is outside the viewport.
         visible = not self.source or not self.is_mounted or self.screen.can_view_partial(self)
-        self._next_append = monotonic() + 1 / min(constants.MAX_FPS, 60 if visible else 10)
+        rate = constants.MAX_FPS if visible else min(constants.MAX_FPS, 10)
+        self._next_append = monotonic() + 1 / rate
         await self._stream.write(text)
 
     async def finish_stream(self, *, animate: bool = True) -> None:

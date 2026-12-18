@@ -17,6 +17,11 @@ from tempfile import TemporaryDirectory
 from time import perf_counter, process_time
 from unittest.mock import AsyncMock, patch
 
+from ite.ui.reup.refresh_rate import configure_textual_refresh
+
+# Match the CLI's startup order. Textual caches the screen period on import.
+configure_textual_refresh()
+
 from textual import constants, events
 from textual.containers import Container
 from textual.widgets import TextArea

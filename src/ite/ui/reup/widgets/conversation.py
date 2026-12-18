@@ -54,7 +54,7 @@ class ConversationScroll(VerticalScroll):
     def on_mount(self) -> None:
         self._last_follow_frame = monotonic()
         self._follow_timer = self.set_interval(
-            1 / min(120, constants.MAX_FPS), self._advance_follow, pause=True
+            1 / constants.MAX_FPS, self._advance_follow, pause=True
         )
         self.screen.screen_layout_refresh_signal.subscribe(self, self._follow_content)
         self.call_after_refresh(self._follow_content, self.screen)

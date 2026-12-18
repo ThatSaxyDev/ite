@@ -1,7 +1,7 @@
 """Measure chat scroll paints including ANSI encoding, excluding terminal I/O.
 
 Run with .venv/bin/python scripts/bench_conversation_scroll.py.
-Set TEXTUAL_FPS=120 before launch to exercise a higher screen refresh limit.
+The default follows the display. Set TEXTUAL_FPS to compare a fixed rate.
 """
 
 from __future__ import annotations
@@ -9,6 +9,11 @@ from __future__ import annotations
 import asyncio
 from itertools import pairwise
 from time import perf_counter
+
+from ite.ui.reup.refresh_rate import configure_textual_refresh
+
+# Match the CLI's startup order. Textual caches the screen period on import.
+configure_textual_refresh()
 
 from textual import constants, events
 from textual.app import App, ComposeResult
