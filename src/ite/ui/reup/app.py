@@ -42,6 +42,7 @@ from textual.containers import (
     VerticalScroll,
 )
 from textual.css.query import NoMatches
+from textual.driver import Driver
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widget import AwaitMount, Widget
@@ -406,6 +407,17 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
     on_thread_switcher_row_selected = ThreadsMixin.on_thread_switcher_row_selected
     on_threads_toggle_pressed = PanelsMixin.on_threads_toggle_pressed
     on_update_required_exit_pressed = CloudMixin.on_update_required_exit_pressed
+
+    def get_driver_class(self) -> type[Driver]:
+        driver = super().get_driver_class()
+        if sys.platform != "win32":
+            from textual.drivers.linux_driver import LinuxDriver
+
+            if driver is LinuxDriver:
+                from .terminal_input import ReupTerminalDriver
+
+                return ReupTerminalDriver
+        return driver
 
     def _refresh_delegation_groups(self) -> None:
         from ite.ui.reup.subagents import DelegationGroup

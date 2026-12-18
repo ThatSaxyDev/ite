@@ -743,7 +743,9 @@ class ComposerMixin:
             return None
         newline = text.rfind("\n")
         head, tail = text[: newline + 1], text[newline + 1 :]
-        if not tail:
+        # Ordinary typing and terminal key bursts rarely contain paths.
+        # Avoid a Python scan and regex probe at every character on every edit.
+        if not any(marker in tail for marker in ("/", "~", "\\")):
             return None
         bound_refs = extract_inline_attachment_refs(text)
         for start in self._drop_candidate_starts(tail):
