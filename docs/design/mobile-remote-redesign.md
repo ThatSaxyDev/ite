@@ -789,7 +789,7 @@ Before shipping, verify:
 ## Appendix A: Reference Assets
 
 ### iTE Cloud Web Auth Page (Reference)
-![Auth Page Reference](https://ite.kiishi.space/ite-prev.png)
+![Auth Page Reference](https://ite.kiishi.live/ite-prev.png)
 
 ### iTE Agent Logo (Transparent)
 Transparent background version suitable for chat avatars and branding.

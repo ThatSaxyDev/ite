@@ -1,12 +1,89 @@
 # Chat Feed Scroll Performance — Investigation & Fix Plan
 
-**Status:** Investigation complete, not yet implemented
+## Current behavior
+
+The original investigation below describes an earlier implementation. Live replies now use
+`MarkdownStream` and preserve completed blocks. The activity indicator moves in place when
+needed. `ConversationScroll` follows layout growth until the user scrolls away.
+
+Wheel events used to reach both the animated conversation handler and the immediate
+Textual base handler. That doubled travel and cut short the animation. The conversation
+now suppresses the default vertical handler and leaves modified events to Textual.
+Automatic following uses the configured screen rate up to 120 Hz.
+
+Run the headless probe from the project directory with the editable install.
+
+```sh
+.venv/bin/python scripts/bench_conversation_scroll.py
+TEXTUAL_FPS=120 .venv/bin/python scripts/bench_conversation_scroll.py
+```
+
+The probe dispatches one second of wheel input over 150 Markdown messages. Check actual
+versus expected row travel, distinct scroll paints in the first second and the longest
+gap between paints. The measurement includes ANSI encoding. Terminal output, display
+refresh and concurrent model activity are outside the measurement.
+
+## Long conversations and concurrent output
+
+At 40 or more placements, the feed reuses Textual’s spatial index during full
+layout. The compositor gets the viewport plus one screen above and below it.
+The complete index still determines the scroll extent. Widgets stay mounted so
+their state survives scrolling. Active selections and focused child controls use
+the full layout. The tradeoff is that memory still grows with history.
+
+The first Markdown fragment is sent immediately. Later fragments are grouped
+at up to 60 Hz in view and 10 Hz offscreen, respecting lower Textual limits.
+Finishing the stream flushes queued fragments. Hidden running shell cards keep
+the latest cumulative output and update on the existing 150 ms spinner tick.
+Input requests and final tool results still take effect immediately.
+
+Run the mounted app with synthetic events and a temporary workspace. This
+exercise skips cloud bootstrap and never executes the example shell command.
+
+```sh
+.venv/bin/python scripts/bench_reup_live.py --sizes 50 150 500 1000
+.venv/bin/python scripts/bench_reup_live.py --sizes 1000 --repeats 3
+TEXTUAL_FPS=120 .venv/bin/python scripts/bench_reup_live.py --terminal
+```
+
+Each pass sends 90 upward and 30 downward events in one second. With the
+default sensitivity the net travel is 120 rows, provided the feed is long
+enough. The live pass also streams 120 text fragments, 30 cumulative shell
+updates and ten composer edits. The probe checks final reply and input text.
+Paint counts measure distinct scroll positions in the first second. Gap
+statistics include the first input and motion settling after the last event.
+Peak memory is the process high-water mark across all sizes in a run.
+
+### Sample measurements
+
+A local 140 × 45 headless run with Textual 8.2.8 at 60 Hz, including ANSI
+encoding, compared the single wheel handler before and after the long-feed
+changes. Each row is one live pass. Timing varies with system load.
+
+| Messages | Scroll paints before | Scroll paints after | 95th percentile gap before | 95th percentile gap after |
+| ---: | ---: | ---: | ---: | ---: |
+| 50 | 57 | 58 | 33.9 ms | 26.0 ms |
+| 150 | 17 | 60 | 178.5 ms | 20.5 ms |
+| 500 | 9 | 60 | 364.8 ms | 29.2 ms |
+| 1,000 | 3 | 46 | 638.8 ms | 49.7 ms |
+
+At 1,000 messages this run peaked at 634 MiB and still had a 114 ms gap
+during live scrolling. Textual defers cyclic garbage collection during scroll
+animations, so collection can still stall the event loop as motion settles.
+A separate 120 Hz pseudo-terminal run at 150 messages recorded 118 idle
+and 111 live scroll paints in the first second. A pseudo-terminal exercises
+the output driver. Physical display timing requires a terminal emulator and
+a display measurement.
+
+## Original investigation
+
+**Status at time of investigation:** Proposed
 **Scope:** `src/ite/ui/reup/` (Textual Reup runtime, `#conversation` VerticalScroll)
 **Symptom:** Scrolling the TUI chat feed becomes progressively slower as the feed grows; degradation is most visible during streaming but persists after the turn completes.
 
 ---
 
-## TL;DR
+## Original diagnosis
 
 The `#conversation` `VerticalScroll` is a non-virtualized container whose child count grows monotonically with conversation length. Three O(n) operations are executed on every streaming token delta and tool-call tick:
 

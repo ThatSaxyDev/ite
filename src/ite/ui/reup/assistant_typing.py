@@ -11,8 +11,11 @@ class AssistantTypingBuffer:
     """Accept text immediately, then reveal it until starved, finished, or canceled."""
 
     def __init__(
-        self, render: Callable[[str], Awaitable[None]], *, interval: float = 0.01
+        self, render: Callable[[str], Awaitable[None]], *, interval: float = 1 / 60
     ) -> None:
+        # Never reveal faster than the app can paint: Textual caps at 60 FPS
+        # (textual.constants.MAX_FPS), so a shorter interval only burns CPU on
+        # markdown re-parses that are coalesced away before they reach the screen.
         self.render = render
         self.interval = interval
         self.received = ""

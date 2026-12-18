@@ -10,10 +10,10 @@ iTE is an AI coding agent that lives in your terminal. It reads your codebase, u
 
 ```bash
 # macOS / Linux
-curl -fsSL https://ite.kiishi.space/install.sh | bash
+curl -fsSL https://ite.kiishi.live/install.sh | bash
 
 # Windows
-irm https://ite.kiishi.space/install.ps1 | iex
+irm https://ite.kiishi.live/install.ps1 | iex
 
 # Or via package manager
 pipx install ite-agent
@@ -89,5 +89,5 @@ iTE understands your codebase through `AGENTS.md` files — project instructions
 
 ---
 
-**Website:** [ite.kiishi.space](https://ite.kiishi.space)  
-**Docs:** [ite.kiishi.space/docs](https://ite.kiishi.space/docs)
+**Website:** [ite.kiishi.live](https://ite.kiishi.live)  
+**Docs:** [ite.kiishi.live/docs](https://ite.kiishi.live/docs)

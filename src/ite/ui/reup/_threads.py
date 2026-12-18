@@ -492,11 +492,12 @@ class ThreadsMixin:
 
     def _queue_session_tabs_refresh(self) -> None:
         self._session_tabs_version += 1
-        self._run_worker_safely(
-            self._refresh_session_tabs(),
-            exclusive=True,
-            group="session-tabs",
-        )
+        # An exclusive worker may be cancelled before it starts. Create the
+        # coroutine inside the worker so cancellation cannot leave it unawaited.
+        async def refresh() -> None:
+            await self._refresh_session_tabs()
+
+        self._run_worker_safely(refresh, exclusive=True, group="session-tabs")
 
 
     async def _refresh_session_tabs(self) -> None:
@@ -990,27 +991,7 @@ class ThreadsMixin:
             if card is not None:
                 live_state = self._live_shell_call_state.get(call_id)
                 if live_state is not None:
-                    header, command_block, meta_block, body = (
-                        self._build_shell_session_card_sections(
-                            name=live_state.name,
-                            arguments=live_state.arguments,
-                            metadata=live_state.metadata,
-                            payload=live_state.payload,
-                            success=live_state.success,
-                            exit_code=live_state.exit_code,
-                            animate_running=True,
-                            detect=False,
-                        )
-                    )
-                    if isinstance(card, ShellToolCard):
-                        card.set_shell_sections(
-                            header=header,
-                            command=command_block,
-                            meta=meta_block,
-                            body=body,
-                        )
-                    else:
-                        card.update(Group(header, command_block, meta_block, body))
+                    self._render_live_shell_progress(live_state)
                 else:
                     if isinstance(card, ShellToolCard):
                         header, command_block, meta_block, body = (

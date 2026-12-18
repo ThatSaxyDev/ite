@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic
+from unittest.mock import AsyncMock, patch
 
 from textual import events
 from textual.app import App, ComposeResult
-from textual.widgets import Static
+from textual.widgets import Button, Static
 
+from ite.config.config import Config
 from ite.ui.reup._streaming import StreamingMixin
 from ite.ui.reup.app import ReupApp
 from ite.ui.reup.markdown_widget import CopyableCodeBlock, CopyableMarkdown
@@ -75,6 +80,119 @@ class ConversationScrollTests(unittest.TestCase):
 
         asyncio.run(check())
 
+    def test_long_feed_preserves_scroll_extent_focus_and_selection(self) -> None:
+        class HistoryApp(App):
+            CSS = "ConversationScroll > Static { height: auto; }"
+
+            def compose(self) -> ComposeResult:
+                with ConversationScroll():
+                    yield Button("First", id="first")
+                    for i in range(100):
+                        yield Static(f"Message {i}")
+                    yield Static("Latest reply", id="last")
+
+        async def check() -> None:
+            app = HistoryApp()
+            app.animation_level = "none"
+            async with app.run_test(size=(80, 15)) as pilot:
+                feed = app.query_one(ConversationScroll)
+                feed.focus()
+                feed.scroll_end(animate=False)
+                await pilot.pause()
+                last = app.query_one("#last", Static)
+                self.assertTrue(feed.can_view_entire(last))
+                layout = feed.arrange(feed.scrollable_content_region.size)
+                self.assertLess(len(layout.placements), len(feed.children))
+                self.assertGreater(layout.total_region.height, 100)
+                last.text_select_all()
+                await pilot.pause()
+                self.assertEqual(app.screen.get_selected_text(), "Latest reply")
+                app.screen.clear_selection()
+                feed.scroll_to(y=40, animate=False)
+                await pilot.pause()
+                await pilot.resize_terminal(55, 18)
+                self.assertEqual(feed.scroll_y, 40)
+                first = app.query_one("#first", Button)
+                first.focus()
+                await pilot.pause()
+                self.assertTrue(feed.can_view_entire(first))
+                self.assertIs(app.focused, first)
+                self.assertEqual(len(feed.children), 102)
+
+        asyncio.run(check())
+
+    def test_stream_batches_bursts_and_flushes_before_finalization(self) -> None:
+        async def check() -> None:
+            app = ConversationTestApp(activity=False)
+            async with app.run_test() as pilot:
+                await app.stream_assistant_delta("First")
+                await pilot.pause()
+                markdown = app.query_one(CopyableMarkdown)
+                # Hold the next paint so the test is independent of machine speed.
+                markdown._next_append = monotonic() + 10
+                for part in (" second", " third", " fourth"):
+                    await app.stream_assistant_delta(part)
+                self.assertEqual(markdown.source, "First")
+                await markdown.finish_stream()
+                self.assertEqual(markdown.source, "First second third fourth")
+                self.assertIsNone(markdown._flush_timer)
+
+        asyncio.run(check())
+
+    def test_hidden_shell_renders_latest_output_on_spinner_tick(self) -> None:
+        async def check(directory: str) -> None:
+            app = ReupApp(Config(cwd=Path(directory), cloud_auth_enabled=False))
+            with patch.object(app, "_bootstrap_after_mount", new_callable=AsyncMock):
+                async with app.run_test(size=(100, 30)) as pilot:
+                    app._set_startup_state(False)
+                    app.animation_level = "none"
+                    feed = app.query_one(ConversationScroll)
+                    await feed.mount(Static("Earlier message\n" * 80))
+                    await app.add_tool_call_start(
+                        name="shell", call_id="demo", arguments={"command": "echo hi"},
+                        tool_kind=None,
+                    )
+                    await pilot.pause()
+                    feed.scroll_home(animate=False)
+                    await pilot.pause()
+                    app._is_turn_running = True
+                    card = app._tool_widgets["demo"]
+                    self.assertFalse(app.screen.can_view_partial(card))
+                    with patch.object(app, "_render_live_shell_progress") as render:
+                        for payload in ("first", "first and second"):
+                            await app._update_tool_call_progress(
+                                name="shell", call_id="demo", output=payload,
+                                metadata={"running": True}, exit_code=None,
+                            )
+                        render.assert_not_called()
+                        app._tick_top_indicator()
+                        render.assert_called_once()
+                        self.assertEqual(render.call_args.args[0].payload, "first and second")
+                    app._is_turn_running = False
+
+        with TemporaryDirectory() as directory:
+            asyncio.run(check(directory))
+
+    def test_wheel_bursts_apply_sensitivity_once_per_event(self) -> None:
+        async def check() -> None:
+            app = ConversationTestApp(activity=False)
+            async with app.run_test(size=(80, 20)) as pilot:
+                await pilot.pause()
+                feed = app.query_one(ConversationScroll)
+                bottom = feed.max_scroll_y
+                for wheel, delta in ((events.MouseScrollUp, -1), (events.MouseScrollDown, 1)):
+                    start = feed.scroll_y
+                    for _ in range(5):
+                        feed.post_message(wheel(feed, 1, 1, 0, delta, 0, False, False, False))
+                    await pilot.pause()
+                    await pilot.wait_for_scheduled_animations()
+                    expected = start + 5 * delta * app.scroll_sensitivity_y
+                    self.assertEqual(feed.scroll_y, expected)
+                    self.assertEqual(feed.scroll_target_y, expected)
+                    self.assertEqual(feed._following, expected == bottom)
+
+        asyncio.run(check())
+
     def test_streaming_respects_manual_scroll_and_resumes_at_bottom(self) -> None:
         async def check(activity: bool, mouse: bool) -> None:
             app = ConversationTestApp(activity)
@@ -96,6 +214,7 @@ class ConversationScrollTests(unittest.TestCase):
                     feed.focus()
                     await pilot.press("pageup")
                 await pilot.pause()
+                await pilot.wait_for_scheduled_animations()
                 position = feed.scroll_y
                 self.assertLess(position, feed.max_scroll_y)
 

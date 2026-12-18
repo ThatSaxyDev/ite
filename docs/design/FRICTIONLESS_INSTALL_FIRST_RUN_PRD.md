@@ -7,7 +7,7 @@ iTE should be installable and usable with the fewest possible user-managed depen
 The target experience is:
 
 ```bash
-curl -fsSL https://ite.kiishi.space/install.sh | sh
+curl -fsSL https://ite.kiishi.live/install.sh | sh
 ite
 ```
 
@@ -98,7 +98,7 @@ Current Reup first-run behavior:
 The new user runs:
 
 ```bash
-curl -fsSL https://ite.kiishi.space/install.sh | sh
+curl -fsSL https://ite.kiishi.live/install.sh | sh
 ite
 ```
 
@@ -229,13 +229,13 @@ iTE must provide a first-class installer that does not depend on `pipx`.
 macOS/Linux:
 
 ```bash
-curl -fsSL https://ite.kiishi.space/install.sh | sh
+curl -fsSL https://ite.kiishi.live/install.sh | sh
 ```
 
 Windows:
 
 ```powershell
-irm https://ite.kiishi.space/install.ps1 | iex
+irm https://ite.kiishi.live/install.ps1 | iex
 ```
 
 The installer must not require users to install Python, pip, `pipx`, `uv`, Node, Homebrew, or any other package manager first.
@@ -280,7 +280,7 @@ iTE must publish a runtime manifest.
 Default manifest URL:
 
 ```text
-https://ite.kiishi.space/releases/manifest.json
+https://ite.kiishi.live/releases/manifest.json
 ```
 
 Example:
@@ -322,7 +322,7 @@ The installer should allow a manifest override for development:
 
 ```bash
 ITE_INSTALL_MANIFEST_URL=http://localhost:8000/manifest.json \
-  curl -fsSL https://ite.kiishi.space/install.sh | sh
+  curl -fsSL https://ite.kiishi.live/install.sh | sh
 ```
 
 ### FR3: Standalone Runtime Artifacts
@@ -937,7 +937,7 @@ The feature is successful when a new user can:
 The ideal path is:
 
 ```bash
-curl -fsSL https://ite.kiishi.space/install.sh | sh
+curl -fsSL https://ite.kiishi.live/install.sh | sh
 ite
 ```
 

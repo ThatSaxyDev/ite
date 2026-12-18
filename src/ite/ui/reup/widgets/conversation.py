@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from math import exp
 from time import monotonic
 
 from textual import constants, events
 from textual.containers import VerticalScroll
-from textual.geometry import Offset
+from textual.geometry import Offset, Region, Size
+from textual.layout import DockArrangeResult
 from textual.screen import Screen
+from textual.widget import Widget
+
+_WINDOW_THRESHOLD = 40
 
 
 class ConversationScroll(VerticalScroll):
@@ -17,10 +22,39 @@ class ConversationScroll(VerticalScroll):
     _following_update: bool = False
     _follow_active: bool = False
 
+    def arrange(self, size: Size, optimal: bool = False) -> DockArrangeResult:
+        """Keep the full scroll extent but compose only nearby messages."""
+        layout = super().arrange(size, optimal)
+        if optimal or len(layout.placements) < _WINDOW_THRESHOLD or not size.height:
+            return layout
+        # Textual already uses this spatial index on scroll-only frames. Reuse
+        # it during full layout too, when a live block changes height. Keep
+        # one screen on either side for short jumps and keyboard navigation.
+        if self.screen.selections or (self.has_focus_within and not self.has_focus):
+            return layout
+        bottom = max(0, layout.total_region.bottom - size.height)
+        y = min(self.scroll_offset.y, bottom)
+        window = Region(0, y - size.height, size.width, size.height * 3)
+        nearby = layout.get_visible_placements(window)
+        # Share the original spatial map and widget set. Offscreen widgets
+        # stay mounted, retain their state, and contribute to scrollbar size.
+        return replace(layout, placements=nearby)
+
+    def on_descendant_focus(self, event: events.DescendantFocus) -> None:
+        # A keyboard jump may target a button beyond the composed window.
+        target = event.widget
+        if not target.region and len(self.children) >= _WINDOW_THRESHOLD:
+            self.refresh(layout=True)
+            self.call_after_refresh(self._reveal_focused, target)
+
+    def _reveal_focused(self, target: Widget) -> None:
+        if self.screen.focused is target:
+            target.scroll_visible(animate=False)
+
     def on_mount(self) -> None:
         self._last_follow_frame = monotonic()
         self._follow_timer = self.set_interval(
-            1 / min(60, constants.MAX_FPS), self._advance_follow, pause=True
+            1 / min(120, constants.MAX_FPS), self._advance_follow, pause=True
         )
         self.screen.screen_layout_refresh_signal.subscribe(self, self._follow_content)
         self.call_after_refresh(self._follow_content, self.screen)
@@ -80,21 +114,38 @@ class ConversationScroll(VerticalScroll):
             elif new_value < old_value:
                 self._following = False
 
+    # Textual dispatches to base handlers too. stop() only prevents bubbling,
+    # so suppress the second, instant scroll that would cancel our animation.
+    # Leave modified wheel events to the base horizontal scroll handler.
     def _on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
-        if event.ctrl or event.shift:
-            super()._on_mouse_scroll_up(event)
-        elif self.allow_vertical_scroll and self._scroll_up_for_pointer(
-            animate=True, duration=0.075, easing="out_cubic"
-        ):
-            event.stop()
+        self._scroll_wheel(event, -1)
 
     def _on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        self._scroll_wheel(event, 1)
+
+    def _scroll_wheel(self, event: events.MouseEvent, direction: int) -> None:
         if event.ctrl or event.shift:
-            super()._on_mouse_scroll_down(event)
-        elif self.allow_vertical_scroll and self._scroll_down_for_pointer(
-            animate=True, duration=0.075, easing="out_cubic"
-        ):
-            event.stop()
+            return
+        event.prevent_default()
+        if not self.allow_vertical_scroll:
+            return
+        target = self.validate_scroll_target_y(
+            self.scroll_target_y + direction * self.app.scroll_sensitivity_y
+        )
+        if target == self.scroll_target_y:
+            return
+        # Move the first row on input, without waiting for an animation tick.
+        # Subsequent events accumulate against the destination of the burst.
+        if self.scroll_y == self.scroll_target_y and abs(target - self.scroll_y) > 1:
+            self.scroll_y += direction
+        self._scroll_to(
+            y=target,
+            animate=self.app.animation_level != "none",
+            duration=0.06,
+            easing="out_cubic",
+            release_anchor=direction < 0,
+        )
+        event.stop()
 
     @property
     def scroll_offset(self) -> Offset:

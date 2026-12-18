@@ -341,6 +341,8 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
         "styles/shared.tcss",
         "styles/update_required.tcss",
     ]
+    # Let Textual defer cyclic collection during active scroll animations.
+    PAUSE_GC_ON_SCROLL = True
     TITLE = "iTE"
     BINDINGS = [
         Binding("ctrl+enter", "send", "Send"),
@@ -406,16 +408,16 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
     on_update_required_exit_pressed = CloudMixin.on_update_required_exit_pressed
 
     def _refresh_delegation_groups(self) -> None:
-        from ite.ui.reup.subagents import DelegationGroup, DelegationStatus
+        from ite.ui.reup.subagents import DelegationGroup
 
-        for group in self.query(DelegationGroup):
-            group.refresh_group()
+        # Delegation cards are direct children. Walking every Markdown subtree
+        # twice per tick can consume an entire frame in a long conversation.
+        for child in self._conversation.children:
+            if isinstance(child, DelegationGroup):
+                child.refresh_group()
         server = self._remote_server
         session = self.agent.session if self.agent else None
-        status = next(iter(self.query(DelegationStatus)), None)
-        if status is not None:
-            runtime = getattr(session, "subagent_runtime", None)
-            status.sync(runtime)
+        self._delegation_status.sync(getattr(session, "subagent_runtime", None))
         if server and server.is_running and session:
             state = (session.session_id, session.subagent_runtime.live_state())
             if state != getattr(self, "_last_delegation_state", None):
@@ -690,7 +692,8 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
             with Container(id="chat-panel"):
                 with Horizontal(id="chat-body"):
                     with Container(id="conversation-shell"):
-                        yield ConversationScroll(id="conversation")
+                        self._conversation = ConversationScroll(id="conversation")
+                        yield self._conversation
                         yield Static("", id="empty-state")
                         with Container(id="startup-state"):
                             with Vertical(id="startup-stack"):
@@ -789,7 +792,8 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
                         with Horizontal(id="aside-panel-header"):
                             yield Static("Aside", id="aside-panel-title")
                         yield VerticalScroll(id="aside-panel-body")
-            yield DelegationStatus()
+            self._delegation_status = DelegationStatus()
+            yield self._delegation_status
             with Horizontal(id="composer"):
                 with Container(id="prompt-container"):
                     with Horizontal(id="prompt-row"):
@@ -1462,10 +1466,13 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
         # Skip during bulk hydration - we'll scroll once at the end
         if self._hydrating_from_snapshot:
             return
-        conversation = self.query_one("#conversation", VerticalScroll)
+        # Skip the DOM lookup when there is no indicator to pin.
         indicator = self._activity_widget
+        if indicator is None:
+            return
+        conversation = self.query_one("#conversation", VerticalScroll)
         children = conversation.children
-        if indicator is not None and indicator.parent is conversation and children[-1] is not indicator:
+        if indicator.parent is conversation and children[-1] is not indicator:
             conversation.move_child(indicator, after=children[-1])
 
     async def _dedupe_activity_indicators(

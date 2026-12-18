@@ -2,23 +2,23 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-iTE is a production-ready AI coding agent for serious terminal work: it understands your codebase, executes real changes, and keeps you in control. Learn more at [ite.kiishi.space](https://ite.kiishi.space).
+iTE is a production-ready AI coding agent for serious terminal work: it understands your codebase, executes real changes, and keeps you in control. Learn more at [ite.kiishi.live](https://ite.kiishi.live).
 
 
-![iTE Demo](https://ite.kiishi.space/demo.gif)
+![iTE Demo](https://ite.kiishi.live/demo.gif)
 
 ## Install
 
 ### macOS / Linux
 
 ```bash
-curl -fsSL https://ite.kiishi.space/install.sh | bash
+curl -fsSL https://ite.kiishi.live/install.sh | bash
 ```
 
 ### Windows (PowerShell)
 
 ```powershell
-irm https://ite.kiishi.space/install.ps1 | iex
+irm https://ite.kiishi.live/install.ps1 | iex
 ```
 
 The installer detects your OS and architecture, downloads the latest standalone iTE binary, verifies its checksum, and adds `ite` to your PATH. No dependencies required.
@@ -30,7 +30,7 @@ Installer source: [macOS / Linux](scripts/install.sh) and
 
 ## Verifying Integrity
 
-The installer automatically verifies the SHA-256 checksum of every downloaded archive against the [release manifest](https://ite.kiishi.space/releases/manifest.json).
+The installer automatically verifies the SHA-256 checksum of every downloaded archive against the [release manifest](https://ite.kiishi.live/releases/manifest.json).
 
 ## Python Package
 
@@ -74,5 +74,5 @@ licenses.
 
 ## Documentation
 
-- [iTE Docs](https://ite.kiishi.space/docs)
+- [iTE Docs](https://ite.kiishi.live/docs)
 - [Learning mode (experimental)](docs/learning.md) — use `/learn on` to write the code yourself while iTE guides and reviews.

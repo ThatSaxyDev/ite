@@ -11,9 +11,9 @@ iTE is a Python 3.11+ coding agent for the terminal, with a Textual interface, a
 The terminal runtime is open source under the [MIT License](LICENSE). GitHub recognizes the license on the public repository. The hosted web application and backend API are proprietary, separately offered subscription services. Runtime licensing does not grant cloud service access; third-party dependencies and bundled materials retain their own licenses.
 
 ```bash
-curl -fsSL https://ite.kiishi.space/install.sh | bash
+curl -fsSL https://ite.kiishi.live/install.sh | bash
 # Windows PowerShell:
-# irm https://ite.kiishi.space/install.ps1 | iex
+# irm https://ite.kiishi.live/install.ps1 | iex
 pipx install ite-agent
 ```
 

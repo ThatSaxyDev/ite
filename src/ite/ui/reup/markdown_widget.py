@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from time import monotonic
+
+from textual import constants
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal
 from textual.content import Content
+from textual.timer import Timer
 from textual.widgets import Button, Markdown, Static
 from textual.widgets._markdown import MarkdownBlock, MarkdownFence, MarkdownStream
 
@@ -142,6 +146,9 @@ class CopyableMarkdown(Markdown):
     """Markdown widget with copyable code blocks."""
 
     _stream: MarkdownStream | None = None
+    _next_append: float = 0
+    _flush_timer: Timer | None = None
+    _pending_text: list[str] | None = None
     _typing: AssistantTypingBuffer | None = None
 
     async def type_fragment(self, fragment: str) -> None:
@@ -151,10 +158,32 @@ class CopyableMarkdown(Markdown):
         self._typing.append(fragment)
 
     async def stream_fragment(self, fragment: str) -> None:
-        """Append in the background, combining bursts when rendering is busy."""
+        """Show the first fragment immediately, then combine sub-frame bursts."""
+        if not fragment:
+            return
         if self._stream is None:
             self._stream = Markdown.get_stream(self)
-        await self._stream.write(fragment)
+        if self._pending_text is None:
+            self._pending_text = []
+        self._pending_text.append(fragment)
+        if self._flush_timer is None:
+            delay = self._next_append - monotonic()
+            if delay > 0:
+                self._flush_timer = self.set_timer(delay, self._flush_fragments)
+            else:
+                await self._flush_fragments()
+
+    async def _flush_fragments(self) -> None:
+        self._flush_timer = None
+        if self._stream is None or not self._pending_text:
+            return
+        text = "".join(self._pending_text)
+        self._pending_text.clear()
+        # Leave time for scrolling through history. Finalization always drains
+        # the queue immediately, even when the reply is outside the viewport.
+        visible = not self.source or not self.is_mounted or self.screen.can_view_partial(self)
+        self._next_append = monotonic() + 1 / min(constants.MAX_FPS, 60 if visible else 10)
+        await self._stream.write(text)
 
     async def finish_stream(self, *, animate: bool = True) -> None:
         """Flush all queued text before finalization or removal."""
@@ -168,7 +197,11 @@ class CopyableMarkdown(Markdown):
             finally:
                 if self._typing is typing:
                     self._typing = None
+        if self._flush_timer is not None:
+            self._flush_timer.stop()
+            await self._flush_fragments()
         if self._stream is not None:
+            self._next_append = 0
             stream, self._stream = self._stream, None
             await stream.stop()
 

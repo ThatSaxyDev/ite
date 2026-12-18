@@ -140,22 +140,19 @@ class StreamingMixin:
 
     async def stream_assistant_delta(self, content: str) -> None:
         self._streaming_buffer += content
-        conversation = self.query_one("#conversation", VerticalScroll)
         if self._streaming_widget is None:
+            conversation = self.query_one("#conversation", VerticalScroll)
             self._streaming_widget = Container(
                 CopyableMarkdown(""),
                 classes="block assistant",
             )
-            self._streaming_widget.styles.opacity = 0.7
+            # Mount at full opacity: a fade-in here animates exactly while
+            # tokens are streaming, when the render pipeline is busiest.
             await conversation.mount(self._streaming_widget)
-            if self._streaming_widget.is_mounted:
-                self._streaming_widget.styles.animate(
-                    "opacity", 1.0, duration=0.14, easing="out_cubic", level="basic"
-                )
             self._message_count += 1
             self._refresh_empty_state()
+            await self._pin_activity_indicator_to_end()
         await self._update_streaming_markdown(self._streaming_buffer, fragment=content)
-        await self._pin_activity_indicator_to_end()
 
 
     async def finalize_streaming_message(self, final_text: str | None = None, *, animate: bool = True) -> None:
@@ -1904,30 +1901,42 @@ class StreamingMixin:
             exit_code=exit_code,
         )
         self._live_shell_call_state[call_id] = state
-        header, command_block, meta_block, body = self._build_shell_session_card_sections(
-            name=name,
-            arguments=args,
-            metadata=md,
-            payload=accumulated_payload,
-            success=True,
-            exit_code=exit_code,
+        # Always record progress and input availability. A hidden card can
+        # display the latest cumulative payload on the next spinner tick.
+        if not (
+            isinstance(card, ShellToolCard)
+            and card.is_mounted
+            and self._is_turn_running
+            and call_id in self._run_state().running_shell_call_ids
+            and not self.screen.can_view_partial(card)
+        ):
+            self._render_live_shell_progress(state)
+
+        is_awaiting_shell_input = self._active_shell_input_call_id() is not None
+        # Streaming output can repeat the same state many times per frame.
+        # Only transitions need indicator workers and remote notifications.
+        label = "waiting on shell" if is_awaiting_shell_input else "idle"
+        if (self._top_state_text, self._top_busy) != (label, is_awaiting_shell_input):
+            self._set_loading_state(label, busy=is_awaiting_shell_input)
+        if was_awaiting_shell_input != is_awaiting_shell_input:
+            await self._broadcast_remote_state()
+
+
+    def _render_live_shell_progress(self, state: ShellSessionCardState) -> None:
+        header, command, meta, body = self._build_shell_session_card_sections(
+            name=state.name,
+            arguments=state.arguments,
+            metadata=state.metadata,
+            payload=state.payload,
+            success=state.success,
+            exit_code=state.exit_code,
             animate_running=True,
             detect=False,
         )
-        if isinstance(card, ShellToolCard):
-            card.set_shell_sections(
-                header=header, command=command_block, meta=meta_block, body=body
-            )
+        if isinstance(state.card, ShellToolCard):
+            state.card.set_shell_sections(header=header, command=command, meta=meta, body=body)
         else:
-            card.update(Group(header, command_block, meta_block, body))
-
-        is_awaiting_shell_input = self._active_shell_input_call_id() is not None
-        if is_awaiting_shell_input:
-            self._set_loading_state("waiting on shell", busy=True)
-        else:
-            self._set_loading_state("idle", busy=False)
-        if was_awaiting_shell_input != is_awaiting_shell_input:
-            await self._broadcast_remote_state()
+            state.card.update(Group(header, command, meta, body))
 
 
     async def _move_card_to_bottom(self, card: Widget) -> None:
