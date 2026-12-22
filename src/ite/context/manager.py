@@ -66,6 +66,14 @@ class ContextManager:
         self._plan_mode_enabled = False
         self._plan_phase = "idle"
 
+    def set_model_name(self, name: str) -> None:
+        if self._model_name != name:
+            self._model_name = name
+            self._provider_token_ratio = 1.0
+            self._latest_usage = TokenUsage()
+            for message in self._message_items():
+                message.token_count = None
+
     @property
     def message_count(self) -> int:
         return len(self._message_items())

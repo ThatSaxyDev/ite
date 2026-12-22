@@ -20,8 +20,8 @@
     padding: 0 1;
     background: $panel;
     color: $foreground;
-    text-align: right;
-    content-align: right middle;
+    text-align: left;
+    content-align: left middle;
 }
 
 .aside-assistant-body {
@@ -77,8 +77,8 @@
     background: transparent;
     border: heavy $primary-muted;
     color: $foreground;
-    text-align: right;
-    content-align: right middle;
+    text-align: left;
+    content-align: left middle;
 }
 
 .chat-loading-indicator {
@@ -859,7 +859,6 @@
 
 .block.tool.running.shell-card {
     min-height: 4;
-    max-height: 18;
 }
 
 .shell-card-header {
@@ -877,11 +876,18 @@
 }
 
 .shell-card-scroll {
+    margin-left: 2;
+    border: round $border 28%;
+    padding: 0 1;
     height: auto;
     max-height: 18;
     min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
+}
+
+.block.tool.error.shell-card .shell-card-scroll {
+    border: round $warning 55%;
 }
 
 .block.tool.running.shell-card .shell-card-scroll {

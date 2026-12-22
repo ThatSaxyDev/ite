@@ -134,3 +134,21 @@ def test_save_session_skips_untouched_sessions(
     asyncio.run(host.save_session())
 
     assert not list((tmp_path / "data" / "sessions").glob("*.json"))
+
+
+def test_desktop_resume_skips_other_projects_but_includes_terminal_threads(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import asyncio
+    from dataclasses import replace
+
+    monkeypatch.setattr(session_manager_module, "get_data_dir", lambda: tmp_path / "data")
+    manager = SessionManager()
+    manager.save_session(_snapshot("terminal", tmp_path))
+    manager.save_session(replace(_snapshot("other", tmp_path), project_id="other"))
+    host = _host(tmp_path)
+    host.roots = (tmp_path.resolve(),)
+    host.project_id = "current"
+    host._desktop_local = True
+    assert host._load_session_snapshot().session_id == "terminal"
+    assert not asyncio.run(host.restore_session("other"))

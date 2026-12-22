@@ -309,6 +309,7 @@ def serve(
             cwd=workspace_dir,
             config=config,
             access_checker=allow_local_client,
+            desktop_local=True,
             roots=project_roots,
             project_id=project_id,
             project_name=project_name,

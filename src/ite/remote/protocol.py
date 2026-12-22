@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from typing import Any
 
@@ -271,3 +272,77 @@ def serialize_plan_ready_request(
         "question_count": int(question_count),
         "timestamp": utc_now_iso(),
     }
+
+
+def desktop_history(events: list[dict[str, Any]], before: int | None = None) -> dict[str, Any]:
+    """Page local history by raw event offset, including invisible events in the cursor."""
+    end = len(events) if before is None else min(len(events), max(0, before))
+    start = max(0, end - MAX_REMOTE_TRANSCRIPT_MESSAGES)
+    calls: dict[str, dict[str, Any]] = {}
+    entries = []
+    # The first result on a page can belong to an earlier assistant batch.
+    for i in range(max(0, start - MAX_REMOTE_TRANSCRIPT_MESSAGES), end):
+        event = events[i]
+        message = event.get("message") or {}
+        for call in message.get("tool_calls") or []:
+            if isinstance(call, dict) and call.get("id"):
+                calls[str(call["id"])] = call.get("function") or {}
+        if i < start:
+            continue
+        entry = serialize_transcript_message(event, content_limit=MAX_REMOTE_RECENT_TEXT_CHARS)
+        if entry is None:
+            continue
+        entry["offset"] = i
+        content = message.get("content")
+        if isinstance(content, list):
+            content = "\n".join(str(part.get("text") or "") for part in content
+                                if isinstance(part, dict) and part.get("type") == "text")
+        if entry["role"] == "tool":
+            ui = entry["tool_ui"]
+            raw = message["tool_ui"] if isinstance(message.get("tool_ui"), dict) else {}
+            call = calls.get(entry["tool_call_id"], {})
+            ui["name"] = ui["name"] or str(call.get("name") or "tool")
+            arguments = call.get("arguments") or ""
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments)
+                except (ValueError, RecursionError):
+                    arguments = {}
+            fields = {}
+            if isinstance(arguments, dict):
+                # Keep identifiers even when a write contains an entire file.
+                for key in ("path", "file_path", "command", "pattern", "query", "url", *arguments):
+                    if key not in arguments or key in fields:
+                        continue
+                    if key.lower() in {"api_key", "apikey", "token", "password", "secret",
+                                       "headers", "env", "authorization", "access_token", "refresh_token"}:
+                        continue
+                    value = arguments[key]
+                    if isinstance(value, str) and len(value) > 2048:
+                        value = compact_text(value, 2048)
+                    candidate = {**fields, key: value}
+                    if len(json.dumps(candidate, ensure_ascii=False)) <= 4096:
+                        fields = candidate
+                    if len(fields) >= 24:
+                        break
+            ui["arguments"] = json.dumps(fields, ensure_ascii=False)
+            ui["exit_code"] = raw.get("exit_code")
+            ui["elapsed_seconds"] = raw.get("elapsed_seconds")
+            ui["diff"] = compact_text(raw.get("diff") or "", MAX_REMOTE_RECENT_TEXT_CHARS)
+            ui["command"] = ui["command"] or compact_text(ui["metadata"].get("command") or "", 4096)
+            ui["success"] = bool(raw.get("success", not ui["error"] and ui["exit_code"] in (0, None)))
+            if not ui["output"] and not ui["error"]:
+                ui["output"] = compact_text(content or "", MAX_REMOTE_RECENT_TEXT_CHARS)
+            ui["truncated"] = bool(raw.get("truncated")) or (
+                not raw.get("output") and len(str(content or "")) > MAX_REMOTE_RECENT_TEXT_CHARS
+            ) or any(
+                len(str(raw.get(key) or "")) > MAX_REMOTE_RECENT_TEXT_CHARS
+                for key in ("output", "diff", "error")
+            )
+            entry.pop("content", None)
+        elif isinstance(content, str) and content.strip():
+            entry["content"] = content
+        else:
+            continue
+        entries.append(entry)
+    return {"transcript": entries, "history_before": start}

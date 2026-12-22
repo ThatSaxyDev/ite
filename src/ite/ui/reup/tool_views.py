@@ -1940,6 +1940,7 @@ def render_shell_result_payload(
     max_lines: int | None = None,
     syntax_theme: str = "textual-dark",
     include_meta: bool = True,
+    framed: bool = True,
 ) -> list[Any]:
     palette = render_palette(theme_variables)
     md = metadata if isinstance(metadata, dict) else {}
@@ -1971,42 +1972,28 @@ def render_shell_result_payload(
             blocks.append(indent(summary))
 
     def render_section(text: str, *, tone: str) -> Any:
+        hidden = 0
         if max_lines is not None:
             lines = text.splitlines()
             if len(lines) > max_lines:
-                preview = "\n".join(lines[:max_lines])
                 hidden = len(lines) - max_lines
-                return indent(
-                    render_shell_output_frame(
-                        Group(
-                            render_terminal_payload(
-                                preview,
-                                tone=tone,
-                                theme_variables=theme_variables,
-                                detect=detect,
-                                syntax_theme=syntax_theme,
-                            ),
-                            Text(
-                                f"… +{hidden} lines · [expand]",
-                                style=palette["muted"],
-                            ),
-                        ),
-                        tone=tone,
-                        theme_variables=theme_variables,
-                    )
-                )
-        return indent(
-            render_shell_output_frame(
-                render_terminal_payload(
-                    text,
-                    tone=tone,
-                    theme_variables=theme_variables,
-                    detect=detect,
-                    syntax_theme=syntax_theme,
-                ),
-                tone=tone,
-                theme_variables=theme_variables,
+                text = "\n".join(lines[:max_lines])
+        body = render_terminal_payload(
+            text,
+            tone=tone,
+            theme_variables=theme_variables,
+            detect=detect,
+            syntax_theme=syntax_theme,
+        )
+        if hidden:
+            body = Group(
+                body,
+                Text(f"… +{hidden} lines · [expand]", style=palette["muted"]),
             )
+        if not framed:
+            return body
+        return indent(
+            render_shell_output_frame(body, tone=tone, theme_variables=theme_variables)
         )
 
     if view.stdout and view.stderr:

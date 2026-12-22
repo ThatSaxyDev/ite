@@ -2166,6 +2166,7 @@ class Agent:
                         continue_after=True,
                     )
 
+            elapsed_by_call: dict[str, float] = {}
             tool_call_results: list[tuple[str, ToolResultMessage, ToolResult]] = []
             skipped_plan_validation_errors: list[str] = []
             seen_discovery_calls: set[
@@ -2459,6 +2460,7 @@ class Agent:
                 if discovery_signature is not None and result.success:
                     discovery_result_cache[discovery_signature] = result
 
+                elapsed_by_call[tool_call.call_id] = tool_elapsed
                 yield AgentEvent.tool_call_complete(
                     tool_call.call_id,
                     tool_call.name,
@@ -2493,6 +2495,7 @@ class Agent:
                     tool_result.content,
                     tool_ui={
                         "name": tool_name,
+                        "elapsed_seconds": elapsed_by_call.get(tool_result.tool_call_id),
                         "success": result.success,
                         "output": result.output,
                         "error": result.error,

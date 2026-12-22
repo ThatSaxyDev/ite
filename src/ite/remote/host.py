@@ -40,6 +40,7 @@ from ite.voice import VoiceRecorder, VoiceRecorderError, transcribe_voice_file
 
 from .protocol import (
     build_remote_transcript,
+    desktop_history,
     serialize_agent_event,
     serialize_approval_request,
     serialize_plan_question_request,
@@ -126,6 +127,7 @@ class HeadlessRuntimeHost:
         roots: tuple[Path, ...] | None = None,
         project_id: str = "",
         project_name: str = "",
+        desktop_local: bool = False,
     ) -> "HeadlessRuntimeHost":
         workspace = (cwd or Path.cwd()).resolve()
         project_roots = tuple(Path(item).resolve() for item in (roots or (workspace,)))
@@ -137,7 +139,7 @@ class HeadlessRuntimeHost:
         # re-loading would discard that and leave the runtime with no model, so
         # the app would report "no model" while inference failed with no creds.
         resolved_config = config if config is not None else load_config(cwd=workspace)
-        return cls(
+        host = cls(
             config=resolved_config,
             cwd=workspace,
             roots=project_roots,
@@ -146,6 +148,10 @@ class HeadlessRuntimeHost:
             session_provider=session_provider,
             access_checker=access_checker,
         )
+
+        # Startup may restore a thread before the transport starts.
+        host._desktop_local = desktop_local
+        return host
 
     async def start(self, *, transport: str = "relay") -> RemoteRuntimeServer:
         self._desktop_local = transport == "direct"
@@ -237,15 +243,16 @@ class HeadlessRuntimeHost:
     # ------------------------------------------------------------------ state
 
     def build_state(self) -> dict[str, Any]:
+        from ite.safety.permissions import current_mode
+
         session = self._session
-        transcript: list[dict[str, Any]] = []
+        mode = current_mode(self.config)
+        events = []
         if session is not None and session.context_manager is not None:
-            transcript_state = session.context_manager.export_transcript_state()
-            transcript = build_remote_transcript(
-                transcript_state.get("events", [])
-                if isinstance(transcript_state, dict)
-                else []
-            )
+            events = session.context_manager.export_transcript_state().get("events", [])
+        history = desktop_history(events) if self._desktop_local else {
+            "transcript": build_remote_transcript(events)
+        }
 
         session_id = str(getattr(session, "session_id", "") or "")
         run_state = self._run_state
@@ -263,6 +270,9 @@ class HeadlessRuntimeHost:
                 "workspace": str(self.cwd),
                 "model": str(self.config.model_name or ""),
                 "approval_mode": str(self.config.approval.value),
+                "permission_mode": mode.value if mode else "custom",
+                "context_tokens": session.context_manager.latest_usage.prompt_tokens if session and session.context_manager else 0,
+                "total_tokens": session.context_manager.total_usage.total_tokens if session and session.context_manager else 0,
                 "model_source": self.config.model.source_kind or "",
                 "reasoning_effort": self.config.model.reasoning_effort or "",
                 "reasoning_profile": self._desktop_reasoning_profile(),
@@ -287,7 +297,7 @@ class HeadlessRuntimeHost:
             },
             "delegated_work": session.subagent_runtime.live_state() if session else [],
             "open_sessions": self._list_open_sessions(session_id, run_state),
-            "transcript": transcript,
+            **history,
             "command_feed": list(self._command_feed),
             "change_feed": list(self._change_feed),
             "github": dict(self._github_state) if self._github_state else {"linked": False},
@@ -299,12 +309,26 @@ class HeadlessRuntimeHost:
         from ite.remote.commands import UI_ONLY_COMMANDS
 
         action = payload.get("action")
+        if action == "branches":
+            from ite.git.branches import current_branch, list_local_branches
+
+            if not any((folder / ".git").exists() for folder in (self.cwd, *self.cwd.parents)):
+                return {"branch": "", "branches": []}
+            branches = await asyncio.to_thread(list_local_branches, self.cwd)
+            return {"branch": await asyncio.to_thread(current_branch, self.cwd),
+                    "branches": [branch.name for branch in branches]}
+        if action == "history":
+            before = payload.get("before")
+            if not self._session or payload.get("session_id") != self._active_session_id() or not isinstance(before, int):
+                raise ValueError("This thread has changed. Reopen its history.")
+            events = self._session.context_manager.export_transcript_state()["events"]
+            return {"history": {**desktop_history(events, before), "session_id": self._active_session_id(), "end": before}}
         if action == "catalog":
             self._wants_desktop_suggestions = True
             return {"commands": [
                 {"name": item.name, "description": item.description, "variants": item.variants}
                 for item in build_registry().all_commands()
-                if item.name not in UI_ONLY_COMMANDS
+                if self._desktop_local or item.name not in UI_ONLY_COMMANDS
             ]}
         if action == "account":
             from ite.cloud import get_activity, get_cloud_entitlements_result, get_usage_summary, has_stored_cloud_auth
@@ -320,7 +344,7 @@ class HeadlessRuntimeHost:
             plan = ("Pro plan" if pro else "Free plan") if access.metadata_available else "Plan unavailable"
             quotas = (summary or {}).get("quotas") or {}
             windows = {}
-            for key in ("fiveHour", "sevenDay"):
+            for key in ("fiveHour", "sevenDay", "thirtyDay"):
                 quota = quotas.get(key) or {}
                 if not quota:
                     continue
@@ -336,8 +360,22 @@ class HeadlessRuntimeHost:
                     "reset": reset_label,
                 }
             activity = await asyncio.to_thread(get_activity, self.config) if pro else None
+            from datetime import date, timedelta
+            from ite.ui.reup.settings import SettingsPanel
+
+            daily = SettingsPanel._parse_daily_tokens((activity or {}).get("dailyTokens"))
+            today = date.today()
+            active = {day: n for day, n in daily.items() if day <= today}
+            current, longest = SettingsPanel._compute_streaks(active)
+            busiest = max(active, key=active.get, default=None)
+            days = [today - timedelta(days=i) for i in reversed(range(182))]
             return {"account": {
                 "state": "signed_in",
+                "activity": {
+                    "current": current, "longest": longest, "active": len(active),
+                    "total": sum(active.values()), "busiest": busiest.isoformat() if busiest else "—",
+                    "days": [{"date": day.isoformat(), "tokens": active.get(day, 0)} for day in days],
+                } if activity is not None else None,
                 "name": user.get("name") or "",
                 "email": user.get("email") or "",
                 "plan": plan,
@@ -353,21 +391,23 @@ class HeadlessRuntimeHost:
                 return {"inventory": {}}
             names = sorted({tool.name for tool in session.tool_registry.get_tools()})
             provider = urlsplit(self.config.base_url or "").hostname
-            connections = session.mcp_manager.get_all_servers()
+            from ite.tools.mcp.service import connections_for_session
+            service = connections_for_session(session)
+            connections = [service.snapshot(record) for record in service.records()]
             return {"inventory": {
                 "provider": "iTE" if self.config.model.source_kind == "bundled" else provider or "Local",
                 "version": __version__,
                 "tools": names,
                 "agents": [name.removeprefix("subagent_") for name in names if name.startswith("subagent_")],
                 "skills": [skill["name"] for skill in session.list_available_skills()],
-                "connections": [
-                    {"name": row.get("name"), "status": row.get("status")}
-                    for row in connections
-                ],
+                "connections": connections,
                 "open_island": self.config.integrations.open_island.enabled,
             }}
         if action == "models":
-            from ite.cloud import get_bundled_models, has_stored_cloud_auth
+            from ite.cloud import get_bundled_models_result, has_stored_cloud_auth
+            from ite.ui.reup.model_labels import bundled_model_display_label
+
+            catalog_message = "Sign in to see bundled models."
 
             saved = await asyncio.to_thread(load_saved_custom_provider)
             self._desktop_models = {}
@@ -376,17 +416,21 @@ class HeadlessRuntimeHost:
                 for name, item in sorted(saved.items())
             ]
             if self.config.cloud_auth_enabled and await asyncio.to_thread(has_stored_cloud_auth, self.config):
-                models = await asyncio.to_thread(get_bundled_models, self.config)
+                catalog = await asyncio.to_thread(get_bundled_models_result, self.config)
+                models = catalog.models
+                catalog_message = "" if models else "No bundled models available. Check your account or refresh."
                 self._desktop_models = {
                     str(item["model_name"]): item for item in models if item.get("model_name")
                 }
                 options.extend(
-                    {"name": name, "label": item.get("label") or name, "source": "bundled",
-                     "context_window": item.get("context_window") or 0}
+                    {"name": name, "label": bundled_model_display_label(name, item.get("label")), "source": "bundled",
+                     "context_window": item.get("context_window") or 0,
+                     "unavailable": (item.get("unavailable_reason") or "Unavailable") if item.get("available") is False else "",
+                     "capabilities": [str(cap) for cap in item.get("capabilities") or [] if isinstance(cap, str)]}
                     for name, item in self._desktop_models.items()
                 )
             await self._publish_state()
-            return {"models": options}
+            return {"models": options, "catalog_message": catalog_message}
         if action == "working_changes":
             return {"working_changes": await asyncio.to_thread(self._desktop_working_changes)}
         if action == "shell_input":
@@ -451,6 +495,42 @@ class HeadlessRuntimeHost:
             return {"ok": True}
         if self._run_state.is_turn_running or (self._command_task and not self._command_task.done()):
             raise ValueError("Wait for the active work to finish.")
+        if action == "connection" and self._session:
+            from ite.tools.mcp.service import connections_for_session
+
+            service = connections_for_session(self._session)
+            key = str(payload.get("key") or "")
+            operation = payload.get("operation")
+            try:
+                record = service.record(key)
+                state = service.snapshot(record)
+                if not state["active"]:
+                    raise ValueError("This connection is overridden in this workspace.")
+                if operation == "connect" and state["status"] != "needs_approval":
+                    await service.connect(key)
+                elif operation == "disconnect":
+                    await service.disconnect(key)
+                elif operation in ("enable", "disable"):
+                    await service.set_enabled(key, operation == "enable")
+                else:
+                    raise ValueError("Review local startup in iTE before connecting.")
+            except (ValueError, KeyError, OSError) as exc:
+                raise ValueError("Connection failed. Refresh to review the server status.") from exc
+            return await self.desktop_action({"action": "inventory"})
+        if action in ("checkout", "create_branch"):
+            from ite.git.branches import checkout_branch, create_and_checkout, is_valid_branch_name
+
+            name = str(payload.get("name") or "").strip()
+            current = await self.desktop_action({"action": "branches"})
+            if not current["branch"] or not is_valid_branch_name(name) or name.startswith("-"):
+                raise ValueError("Choose a valid branch in this repository.")
+            if action == "checkout" and name not in current["branches"]:
+                raise ValueError("Refresh the branch list and try again.")
+            operation = checkout_branch if action == "checkout" else create_and_checkout
+            result = await asyncio.to_thread(operation, self.cwd, name)
+            if not result.ok:
+                raise ValueError(result.message)
+            return {**await self.desktop_action({"action": "branches"}), "notice": result.message}
         if action in ("git_stage", "git_unstage", "git_commit", "git_push"):
             from ite.git.working_tree import commit_changes, git_outbound_state, push_current_branch, stage_path, unstage_path
 
@@ -564,6 +644,8 @@ class HeadlessRuntimeHost:
                 api_key, base_url = item["api_key"], item["base_url"]
             elif source == "bundled" and name in self._desktop_models:
                 item = self._desktop_models[name]
+                if item.get("available") is False:
+                    raise ValueError(item.get("unavailable_reason") or "That model is unavailable.")
                 api_key, base_url = "", ""
             else:
                 raise ValueError("Choose a model from the current catalog.")
@@ -575,7 +657,13 @@ class HeadlessRuntimeHost:
             self.config.model.source_kind = source
             self.config.model.context_window = int(item.get("context_window") or DEFAULT_CONTEXT_WINDOW)
             self.config.model.context_window_source = item.get("context_window_source")
-            self.config.model.supports_vision = detect_vision_from_model_name(name)
+            capabilities = item.get("capabilities")
+            self.config.model.supports_vision = (
+                "vision" in capabilities if isinstance(capabilities, list)
+                else detect_vision_from_model_name(name)
+            )
+            if self._session and self._session.context_manager:
+                self._session.context_manager.set_model_name(name)
             self.config.model.reasoning_effort = None
         elif action == "reasoning":
             effort = payload.get("effort")
@@ -596,7 +684,7 @@ class HeadlessRuntimeHost:
                 reasoning_effort=self.config.model.reasoning_effort,
             )
         await self._publish_state()
-        return {"ok": True}
+        return {"ok": True, "applied": action}
 
     def _desktop_reasoning_profile(self) -> dict[str, Any]:
         model = self.config.model
@@ -643,7 +731,7 @@ class HeadlessRuntimeHost:
         if session is None:
             return "iTE Cloud Runtime"
         title = str(getattr(session, "name", "") or "").strip()
-        return title or self.cwd.name or "iTE Cloud Runtime"
+        return title or ("New thread" if self._desktop_local else self.cwd.name or "iTE Cloud Runtime")
 
     def _list_open_sessions(
         self, active_session_id: str, run_state: HostRunState
@@ -670,7 +758,7 @@ class HeadlessRuntimeHost:
             listed = SessionManager().list_sessions(
                 workspace_path=self.cwd,
                 workspace_paths=self.roots,
-                project_id=self.project_id or None,
+                project_id=None if self._desktop_local else self.project_id or None,
                 include_legacy_unscoped=False,
             )
         except Exception:
@@ -678,6 +766,8 @@ class HeadlessRuntimeHost:
             listed = []
         seen = {active_session_id} if active_session_id else set()
         for item in listed:
+            if self._desktop_local and item.get("project_id") and item["project_id"] != self.project_id:
+                continue
             session_id = str(item.get("session_id") or "").strip()
             if not session_id or session_id in seen:
                 continue
@@ -740,8 +830,11 @@ class HeadlessRuntimeHost:
             return manager.load_session(target)
         for item in manager.list_sessions(
             workspace_path=self.cwd,
+            workspace_paths=self.roots if self._desktop_local else None,
             include_legacy_unscoped=False,
         ):
+            if self._desktop_local and item.get("project_id") and item["project_id"] != self.project_id:
+                continue
             if int(item.get("turn_count", 0) or 0) <= 0:
                 continue
             snapshot = manager.load_session(str(item.get("session_id") or ""))
@@ -760,6 +853,10 @@ class HeadlessRuntimeHost:
             return False
         snapshot = self._load_session_snapshot(session_id)
         if snapshot is None:
+            return False
+        if self._desktop_local and (
+            not snapshot.workspace_path or (snapshot.project_id and snapshot.project_id != self.project_id)
+        ):
             return False
         if snapshot.workspace_path:
             stored = Path(snapshot.workspace_path).resolve()
@@ -809,7 +906,7 @@ class HeadlessRuntimeHost:
 
     # ------------------------------------------------------------------- turns
 
-    async def submit_prompt(self, message: str) -> None:
+    async def submit_prompt(self, message: str) -> bool | None:
         text = str(message or "").strip()
         if not text:
             return
@@ -823,7 +920,8 @@ class HeadlessRuntimeHost:
 
         await self._ensure_agent()
         if self._run_state.is_turn_running:
-            # A turn is already running; queueing prompts is out of scope for now.
+            if self._desktop_local:
+                return False
             logger.info("Ignoring prompt while a turn is running")
             return
         await self._start_turn(text)
@@ -867,6 +965,8 @@ class HeadlessRuntimeHost:
         # A command may need a surface the runtime cannot render (a picker, a
         # new thread). Record it so the remote opens the matching modal instead
         # of the request being silently dropped.
+        if self._desktop_local and result.ok and parts and parts[0].lower() in ("/rename", "/compact", "/undo", "/redo"):
+            await self.save_session()
         if result.ui_request:
             self._pending_command_ui = result.ui_request
 
@@ -896,6 +996,12 @@ class HeadlessRuntimeHost:
         assert self._session is not None
         if self._suggestion_task:
             self._suggestion_task.cancel()
+        if self._desktop_local and not self._session.name and not self._session.name_locked:
+            from ite.agent.session_naming import build_fallback_session_title
+
+            title = build_fallback_session_title(display_message or message)
+            if title:
+                self._session.set_fallback_name(title)
         self._run_state.active_turn_id += 1
         turn_id = self._run_state.active_turn_id
         self._run_state.is_turn_running = True
@@ -933,6 +1039,8 @@ class HeadlessRuntimeHost:
                 if event.type == AgentEventType.AGENT_START and display_message:
                     event.data["message"] = display_message
                 await self._handle_event(event, session_id=session_id, turn_id=turn_id)
+                if event.type == AgentEventType.AGENT_ERROR:
+                    self._run_state.turn_had_error = True
                 if event.type == AgentEventType.PLAN_READY:
                     pending_execute = await self._handle_plan_ready(event)
                 if event.type == AgentEventType.AGENT_END:

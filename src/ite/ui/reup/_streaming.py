@@ -1814,6 +1814,7 @@ class StreamingMixin:
             max_lines=max_lines,
             syntax_theme=self._syntax_theme_name(),
             include_meta=False,
+            framed=False,  # The scroll viewport owns the border.
         )
 
         header = Text()

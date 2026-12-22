@@ -1435,11 +1435,14 @@ class ComposerMixin:
             return
 
         recorder = VoiceRecorder()
+        self._voice_busy = True
         try:
             await recorder.start()
-        except VoiceRecorderError:
-            self.post_notice("Flow", "An error occurred, please try again.", timeout=8)
+        except VoiceRecorderError as exc:
+            self.post_notice("Flow", exc.notice, timeout=8)
             return
+        finally:
+            self._voice_busy = False
 
         self._voice_recorder = recorder
         self._voice_target = target
@@ -1495,8 +1498,10 @@ class ComposerMixin:
             if isinstance(insert_target, TextArea) and insert_target.id == "prompt":
                 self._sync_command_palette(insert_target.text)
                 self._resize_composer_for_prompt()
+        except VoiceRecorderError as exc:
+            self.post_notice("Flow", exc.notice, timeout=8)
         except Exception:
-            self.post_notice("Flow", "An error occurred, please try again.", timeout=8)
+            self.post_notice("Flow", "Voice transcription failed. Please try again.", timeout=8)
         finally:
             self._voice_busy = False
             self._flow_meta_frame = 0

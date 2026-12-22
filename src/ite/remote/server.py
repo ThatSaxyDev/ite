@@ -1054,11 +1054,11 @@ class RemoteRuntimeServer:
                     request_id=request_id,
                 )
                 return
-            await self._call(self._submit_prompt, message_text)
+            accepted = await self._call(self._submit_prompt, message_text) is not False
             await self._send(
                 client,
                 "command_ack",
-                {"ok": True, "message": "Prompt submitted."},
+                {"ok": accepted, "message": "Prompt submitted." if accepted else "A turn is already running."},
                 request_id=request_id,
             )
             return
