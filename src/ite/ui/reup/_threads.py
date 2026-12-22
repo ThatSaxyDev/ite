@@ -904,7 +904,7 @@ class ThreadsMixin:
 
 
     def _tick_top_indicator(self) -> None:
-        flow_animating = self._voice_recorder is not None or self._voice_busy
+        dictate_animating = self._voice_recorder is not None or self._voice_busy
         send_animating = self._is_turn_running
         plan_animating = (
             self._account_plan_is_pro is None
@@ -924,7 +924,7 @@ class ThreadsMixin:
             and not self._cloud_auth_busy
             and not self._cloud_bootstrap_busy
             and not onboarding_animating
-            and not flow_animating
+            and not dictate_animating
             and not send_animating
             and not plan_animating
             and not self._session_switching
@@ -936,9 +936,9 @@ class ThreadsMixin:
         if send_animating:
             self._send_meta_frame += 1
             self._update_composer_send_control()
-        if flow_animating:
-            self._flow_meta_frame += 1
-            self._update_composer_flow_control()
+        if dictate_animating:
+            self._dictate_meta_frame += 1
+            self._update_composer_dictate_control()
         if self._top_spinner_index % 3 == 0:
             self._activity_suffix_index += 1
         # Update session switch spinner (centered loader)

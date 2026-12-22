@@ -450,7 +450,7 @@ class HeadlessRuntimeHost:
             from ite.cloud import has_stored_cloud_auth
 
             if not self.config.voice.enabled:
-                raise ValueError("Enable Flow in settings before recording.")
+                raise ValueError("Enable Dictate in settings before recording.")
             if not self.config.voice.groq_api_key and not await asyncio.to_thread(has_stored_cloud_auth, self.config):
                 raise ValueError("Sign in to iTE Cloud or configure a voice provider before recording.")
             if self._voice_recorder is not None:

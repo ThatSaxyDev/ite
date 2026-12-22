@@ -87,7 +87,7 @@ from .composer_views import (
     build_turn_payload,
     composer_meta_text,
     filtered_command_palette,
-    flow_control_text,
+    dictate_control_text,
     render_command_palette,
     render_turn_action_palette,
     send_control_text,
@@ -106,7 +106,7 @@ class ComposerMixin:
         except Exception:
             return
         composer_meta_line.update(self._composer_meta_text())
-        self._update_composer_flow_control()
+        self._update_composer_dictate_control()
         self._update_composer_send_control()
 
 
@@ -133,19 +133,19 @@ class ComposerMixin:
         )
 
 
-    def _update_composer_flow_control(self) -> None:
+    def _update_composer_dictate_control(self) -> None:
         try:
-            flow_control = self.query_one("#composer-flow-control", Static)
+            dictate_control = self.query_one("#composer-dictate-control", Static)
         except Exception:
             return
-        text = flow_control_text(
-            flow_enabled=bool(self.config.voice.enabled),
-            flow_state=self._flow_meta_state(),
-            flow_frame=self._flow_meta_frame,
+        text = dictate_control_text(
+            dictate_enabled=bool(self.config.voice.enabled),
+            dictate_state=self._dictate_meta_state(),
+            dictate_frame=self._dictate_meta_frame,
             styles=self._render_styles(),
         )
-        flow_control.display = bool(text.plain)
-        flow_control.update(text)
+        dictate_control.display = bool(text.plain)
+        dictate_control.update(text)
 
 
     def _composer_meta_text(self) -> Text:
@@ -227,7 +227,7 @@ class ComposerMixin:
             usage_hitbox,
             context_hitbox,
             activity_hitbox,
-            flow_hitbox,
+            dictate_hitbox,
         ) = composer_meta_text(
             cwd=Path(self.config.cwd),
             model_name=model_display_name,
@@ -254,7 +254,7 @@ class ComposerMixin:
         self._composer_usage_hitbox = usage_hitbox
         self._composer_context_hitbox = context_hitbox
         self._composer_activity_hitbox = activity_hitbox
-        self._composer_flow_hitbox = flow_hitbox
+        self._composer_dictate_hitbox = dictate_hitbox
         from rich.cells import cell_len
         from ite.safety.permissions import current_mode
         from ite.config.config import PermissionMode
@@ -269,7 +269,7 @@ class ComposerMixin:
         return text
 
 
-    def _flow_meta_state(
+    def _dictate_meta_state(
         self,
     ) -> Literal["idle", "recording", "transcribing", "missing_key"]:
         if self._voice_recorder is not None:
@@ -910,9 +910,9 @@ class ComposerMixin:
             self.run_worker(self._toggle_plan_mode_from_meta(), exclusive=False)
             event.stop()
 
-    @on(events.Click, "#composer-flow-control")
+    @on(events.Click, "#composer-dictate-control")
 
-    def on_composer_flow_control_click(self, event: events.Click) -> None:
+    def on_composer_dictate_control_click(self, event: events.Click) -> None:
         self.action_toggle_voice_input()
         event.stop()
 
@@ -1413,15 +1413,15 @@ class ComposerMixin:
     async def _start_voice_input(self) -> None:
         if not self.config.voice.enabled:
             self.post_notice(
-                "Flow",
-                "Enable flow with `/flow on` before recording.",
+                "Dictate",
+                "Enable dictation with `/dictate on` before recording.",
                 timeout=6,
             )
             return
         if not self._voice_has_provider():
             self.post_notice(
-                "Flow",
-                "Sign in to iTE Cloud or add a Groq API key with `/flow setup` before recording.",
+                "Dictate",
+                "Sign in to iTE Cloud or add a Groq API key with `/dictate setup` before recording.",
                 timeout=6,
             )
             return
@@ -1429,7 +1429,7 @@ class ComposerMixin:
         target = self.focused
         if not isinstance(target, Input | TextArea):
             self.post_notice(
-                "Flow",
+                "Dictate",
                 "Place your cursor in a text field, then press Ctrl+S.",
             )
             return
@@ -1439,14 +1439,14 @@ class ComposerMixin:
         try:
             await recorder.start()
         except VoiceRecorderError as exc:
-            self.post_notice("Flow", exc.notice, timeout=8)
+            self.post_notice("Dictate", exc.notice, timeout=8)
             return
         finally:
             self._voice_busy = False
 
         self._voice_recorder = recorder
         self._voice_target = target
-        self._flow_meta_frame = 0
+        self._dictate_meta_frame = 0
         self._update_composer_meta_line()
 
 
@@ -1459,7 +1459,7 @@ class ComposerMixin:
         self._voice_recorder = None
         self._voice_target = None
         self._voice_busy = True
-        self._flow_meta_frame = 0
+        self._dictate_meta_frame = 0
         self._update_composer_meta_line()
         audio_path: Path | None = None
         try:
@@ -1476,7 +1476,7 @@ class ComposerMixin:
             assert result is not None, "transcription result must be set"
             transcript = result.transcript.strip()
             if not transcript:
-                self.post_notice("Flow", "No speech detected.")
+                self.post_notice("Dictate", "No speech detected.")
                 return
 
             insert_target = target
@@ -1490,7 +1490,7 @@ class ComposerMixin:
                 transcript,
             ):
                 self.post_notice(
-                    "Flow",
+                    "Dictate",
                     "Choose where the transcript should go, then try again.",
                 )
                 return
@@ -1499,19 +1499,19 @@ class ComposerMixin:
                 self._sync_command_palette(insert_target.text)
                 self._resize_composer_for_prompt()
         except VoiceRecorderError as exc:
-            self.post_notice("Flow", exc.notice, timeout=8)
+            self.post_notice("Dictate", exc.notice, timeout=8)
         except Exception:
-            self.post_notice("Flow", "Voice transcription failed. Please try again.", timeout=8)
+            self.post_notice("Dictate", "Voice transcription failed. Please try again.", timeout=8)
         finally:
             self._voice_busy = False
-            self._flow_meta_frame = 0
+            self._dictate_meta_frame = 0
             self._update_composer_meta_line()
             if audio_path is not None:
                 with contextlib.suppress(OSError):
                     audio_path.unlink(missing_ok=True)
 
 
-    async def _run_voice_command_native(self, args: list[str]) -> None:
+    async def _run_dictate_command_native(self, args: list[str]) -> None:
         action = (args[0] if args else "status").strip().lower()
         if action == "status":
             status = "Ready" if self.config.voice.enabled else "Not enabled"
@@ -1522,7 +1522,7 @@ class ComposerMixin:
             else:
                 key_status = "voice provider missing"
             self.post_notice(
-                "Flow",
+                "Dictate",
                 f"{status}. {key_status}. Press Ctrl+S in any text field.",
                 timeout=5,
             )
@@ -1530,8 +1530,8 @@ class ComposerMixin:
         if action == "setup":
             if len(args) > 1:
                 self.post_notice(
-                    "Flow",
-                    "For security, run `/flow setup` without pasting the key into the command.",
+                    "Dictate",
+                    "For security, run `/dictate setup` without pasting the key into the command.",
                     timeout=8,
                 )
                 return
@@ -1556,12 +1556,12 @@ class ComposerMixin:
                 self._voice_recorder = None
                 self._voice_target = None
             self._voice_busy = False
-            self._flow_meta_frame = 0
+            self._dictate_meta_frame = 0
             self._update_composer_meta_line()
             return
         self.post_notice(
-            "Flow",
-            "Use `/flow setup`, `/flow status`, `/flow on`, or `/flow off`.",
+            "Dictate",
+            "Use `/dictate setup`, `/dictate status`, `/dictate on`, or `/dictate off`.",
             timeout=6,
         )
 

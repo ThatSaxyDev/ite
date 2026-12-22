@@ -1,4 +1,4 @@
-# Flow voice input on Linux and Windows
+# Dictate voice input on Linux and Windows
 
 Use this handoff for Ctrl+S microphone capture in the Python iTE terminal. Work on one platform at a time. **Preserve the working macOS recorder.** The report did not establish whether the original user encountered a capture, shortcut or transcription failure.
 

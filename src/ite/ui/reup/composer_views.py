@@ -230,7 +230,7 @@ def composer_meta_text(
             "plan": (0, 0),
             "context": (0, 0),
             "activity": (0, 0),
-            "flow": (0, 0),
+            "dictate": (0, 0),
         }
         usage_hitbox: tuple[int, int] | None = None
         for index, (name, parts, hitbox_name) in enumerate(segments):
@@ -257,7 +257,7 @@ def composer_meta_text(
             usage_hitbox if show_usage and include_usage else None,
             hitboxes["context"],
             hitboxes["activity"],
-            hitboxes["flow"],
+            hitboxes["dictate"],
         )
 
     width = available_width if available_width and available_width > 0 else None
@@ -300,8 +300,8 @@ def composer_meta_text(
             return built
 
     reserved_width = cell_len("📎  ") + cell_len("  plan off") + cell_len("  git  ▾")
-    flow_width = 0
-    available_for_names = max(4, width - reserved_width - flow_width)
+    dictate_width = 0
+    available_for_names = max(4, width - reserved_width - dictate_width)
     model_cells = max(4, min(max_model_cells, available_for_names // 2))
     branch_cells = max(2, available_for_names - model_cells)
     compact = _build(
@@ -372,14 +372,14 @@ def send_control_text(
     return Text(frames[send_frame % len(frames)], style=f"bold {error}")
 
 
-def flow_control_text(
+def dictate_control_text(
     *,
-    flow_enabled: bool = False,
-    flow_state: Literal["idle", "recording", "transcribing", "missing_key"] = "idle",
-    flow_frame: int = 0,
+    dictate_enabled: bool = False,
+    dictate_state: Literal["idle", "recording", "transcribing", "missing_key"] = "idle",
+    dictate_frame: int = 0,
     styles: dict[str, str] | None = None,
 ) -> Text:
-    if not (flow_enabled or flow_state in {"recording", "transcribing"}):
+    if not (dictate_enabled or dictate_state in {"recording", "transcribing"}):
         return Text("")
     theme = styles or {}
     fg = theme.get("fg", "#d1d5db")
@@ -388,9 +388,9 @@ def flow_control_text(
     error = theme.get("error", "#e35d6a")
     warning = theme.get("warning", "#d18a35")
     primary = theme.get("primary", success)
-    label, style = _flow_control_label(
-        flow_state=flow_state,
-        flow_frame=flow_frame,
+    label, style = _dictate_control_label(
+        dictate_state=dictate_state,
+        dictate_frame=dictate_frame,
         fg=fg,
         muted=muted,
         primary=primary,
@@ -401,10 +401,10 @@ def flow_control_text(
     return Text(label, style=style)
 
 
-def _flow_control_label(
+def _dictate_control_label(
     *,
-    flow_state: Literal["idle", "recording", "transcribing", "missing_key"],
-    flow_frame: int,
+    dictate_state: Literal["idle", "recording", "transcribing", "missing_key"],
+    dictate_frame: int,
     fg: str,
     muted: str,
     primary: str,
@@ -412,25 +412,25 @@ def _flow_control_label(
     warning: str,
     error: str,
 ) -> tuple[str, str]:
-    if flow_state == "recording":
+    if dictate_state == "recording":
         frames = (
             "■  ▰▱▱",
             "■  ▱▰▱",
             "■  ▱▱▰",
             "■  ▱▰▱",
         )
-        return frames[flow_frame % len(frames)], f"bold {error}"
-    if flow_state == "transcribing":
+        return frames[dictate_frame % len(frames)], f"bold {error}"
+    if dictate_state == "transcribing":
         frames = (
             "🎙  ▰▱▱",
             "🎙  ▱▰▱",
             "🎙  ▱▱▰",
             "🎙  ▱▰▱",
         )
-        return frames[flow_frame % len(frames)], f"bold {primary}"
-    if flow_state == "missing_key":
-        return "flow 🎙 setup", f"bold {warning}"
-    return "flow 🎙", f"bold {success or fg or muted}"
+        return frames[dictate_frame % len(frames)], f"bold {primary}"
+    if dictate_state == "missing_key":
+        return "dictate 🎙 setup", f"bold {warning}"
+    return "dictate 🎙", f"bold {success or fg or muted}"
 
 
 def build_command_palette_options(command_registry: Any) -> list[SlashCommandOption]:

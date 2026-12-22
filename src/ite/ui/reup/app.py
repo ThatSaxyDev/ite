@@ -196,7 +196,7 @@ from .composer_views import (
     build_turn_payload,
     composer_meta_text,
     filtered_command_palette,
-    flow_control_text,
+    dictate_control_text,
     render_command_palette,
     render_turn_action_palette,
     send_control_text,
@@ -350,7 +350,7 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
         Binding("ctrl+enter", "send", "Send"),
         Binding("ctrl+c", "interrupt_or_quit", "Interrupt", priority=True),
         Binding("ctrl+l", "clear_input", "Clear Input"),
-        Binding("ctrl+s", "toggle_voice_input", "Flow"),
+        Binding("ctrl+s", "toggle_voice_input", "Dictate"),
         Binding("f1", "show_help", "Help"),
     ]
     MIN_PROMPT_LINES = 2
@@ -388,7 +388,7 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
     on_cloud_sign_in_pressed = CloudMixin.on_cloud_sign_in_pressed
     on_cloud_skip_sign_in_pressed = CloudMixin.on_cloud_skip_sign_in_pressed
     on_command_palette_click = ComposerMixin.on_command_palette_click
-    on_composer_flow_control_click = ComposerMixin.on_composer_flow_control_click
+    on_composer_dictate_control_click = ComposerMixin.on_composer_dictate_control_click
     on_composer_meta_line_click = ComposerMixin.on_composer_meta_line_click
     on_composer_send_control_click = ComposerMixin.on_composer_send_control_click
     on_hooks_toggle_pressed = PanelsMixin.on_hooks_toggle_pressed
@@ -580,8 +580,8 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
         self._composer_context_hitbox: tuple[int, int] = (0, 0)
         self._composer_activity_hitbox: tuple[int, int] = (0, 0)
         self._send_meta_frame: int = 0
-        self._composer_flow_hitbox: tuple[int, int] = (0, 0)
-        self._flow_meta_frame: int = 0
+        self._composer_dictate_hitbox: tuple[int, int] = (0, 0)
+        self._dictate_meta_frame: int = 0
         self._usage_remaining_percent: int | None = None
         self._usage_refresh_in_flight: bool = False
         self._usage_poll_active: bool = False
@@ -815,7 +815,7 @@ class ReupApp(CloudMixin, PanelsMixin, ComposerMixin, ThreadsMixin, TurnMixin, S
                 with Container(id="prompt-container"):
                     with Horizontal(id="prompt-row"):
                         yield ReupPromptTextArea(id="prompt", language="markdown")
-                        yield Static("", id="composer-flow-control")
+                        yield Static("", id="composer-dictate-control")
                         yield Static("", id="composer-send-control")
                     yield Static("", id="command-palette")
                     yield Static("", id="composer-gap")

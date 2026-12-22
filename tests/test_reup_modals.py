@@ -118,7 +118,7 @@ class VoiceSetupModalTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertIsNone(pilot.app.dismissed_result)
 
-    async def test_flow_setup_command_keeps_modal_interactive(self) -> None:
+    async def test_dictate_setup_command_keeps_modal_interactive(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             app = ReupApp(Config(cwd=Path(td), api_key="test-key"))
             with patch.object(app, "_queue_session_tabs_refresh"):
@@ -126,7 +126,7 @@ class VoiceSetupModalTests(unittest.IsolatedAsyncioTestCase):
                     await pilot.pause()
 
                     prompt = app.query_one("#prompt")
-                    prompt.text = "/flow setup"
+                    prompt.text = "/dictate setup"
                     await app.handle_send()
                     await pilot.pause()
 
@@ -139,6 +139,22 @@ class VoiceSetupModalTests(unittest.IsolatedAsyncioTestCase):
                     await pilot.press("escape")
                     await pilot.pause()
 
+                    self.assertNotIsInstance(app.screen, VoiceSetupModal)
+
+    async def test_flow_command_points_to_dictate_without_opening_setup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app = ReupApp(Config(cwd=Path(td), api_key="test-key"))
+            with patch.object(app, "_queue_session_tabs_refresh"):
+                async with app.run_test() as pilot:
+                    await pilot.pause()
+                    prompt = app.query_one("#prompt")
+                    prompt.text = "/flow setup"
+                    with patch.object(app, "post_notice") as notice:
+                        await app.handle_send()
+                        await pilot.pause()
+                    notice.assert_called_once()
+                    self.assertEqual(notice.call_args.args[0], "Dictate")
+                    self.assertIn("/dictate", notice.call_args.args[1])
                     self.assertNotIsInstance(app.screen, VoiceSetupModal)
 
 

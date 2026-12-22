@@ -68,10 +68,12 @@ def redact_sensitive_command_text(text: str) -> str:
     if re.match(r"^/mcp\s+env\s+set(?:\s|$)", lowered):
         parts = stripped.split()
         return " ".join(parts[:5]) + " [redacted]" if len(parts) >= 5 else "/mcp env set [redacted]"
-    if lowered.startswith("/flow setup "):
-        return "/flow setup [redacted]"
+    if lowered.startswith("/dictate setup "):
+        return "/dictate setup [redacted]"
     if lowered.startswith("/voice setup "):
         return "/voice setup [redacted]"
+    if lowered.startswith("/flow setup "):
+        return "/flow setup [redacted]"
     return stripped
 
 

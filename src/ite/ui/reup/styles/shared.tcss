@@ -45,7 +45,7 @@
     color: $foreground-muted;
 }
 
-#composer-flow-control {
+#composer-dictate-control {
     display: none;
     width: auto;
     min-width: 8;
@@ -60,7 +60,7 @@
     pointer: pointer;
 }
 
-#composer-flow-control:hover {
+#composer-dictate-control:hover {
     color: $primary-lighten-1;
 }
 

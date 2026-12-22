@@ -1479,12 +1479,12 @@ class ReupCommandPaletteTests(unittest.TestCase):
         with (
             patch.object(app, "query_one", return_value=meta_line),
             patch.object(app, "_composer_meta_text", return_value="meta"),
-            patch.object(app, "_update_composer_flow_control") as update_flow,
+            patch.object(app, "_update_composer_dictate_control") as update_dictate,
             patch.object(app, "_update_composer_send_control") as update_send,
         ):
             app._update_composer_meta_line()
 
-        update_flow.assert_called_once_with()
+        update_dictate.assert_called_once_with()
         update_send.assert_called_once_with()
 
     def test_composer_meta_click_opens_context_modal(self) -> None:
