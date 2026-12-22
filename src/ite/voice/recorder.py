@@ -3,11 +3,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import re
 import shlex
 import shutil
 import signal
 import sys
 import tempfile
+import wave
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -71,6 +73,57 @@ do {
 }
 """
 
+_ARECORD_INTERRUPTED_MESSAGE = "Aborted by signal Interrupt..."
+_ARECORD_BANNER_PATTERN = re.compile(
+    r"^Recording WAVE '.*' : Signed 16 bit Little Endian, Rate 16000 Hz, Mono$"
+)
+_WAV_CHUNK_FRAMES = 4096
+_STDERR_READ_LIMIT = 64 * 1024
+
+
+def _stderr_is_arecord_interruption(stderr: str) -> bool:
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    interrupted = False
+    for line in lines:
+        if line == _ARECORD_INTERRUPTED_MESSAGE:
+            if interrupted:
+                return False
+            interrupted = True
+        elif not _ARECORD_BANNER_PATTERN.match(line):
+            return False
+    return interrupted
+
+
+def _is_valid_arecord_recording(audio_path: Path) -> bool:
+    try:
+        if not audio_path.is_file():
+            return False
+        with wave.open(str(audio_path), "rb") as wav:
+            channels = wav.getnchannels()
+            sample_width = wav.getsampwidth()
+            if (
+                wav.getcomptype() != "NONE"
+                or channels != 1
+                or sample_width != 2
+                or wav.getframerate() != 16000
+            ):
+                return False
+            frames = wav.getnframes()
+            if frames <= 0:
+                return False
+            block_align = channels * sample_width
+            expected_bytes = frames * block_align
+            bytes_read = 0
+            while bytes_read < expected_bytes:
+                remaining_frames = (expected_bytes - bytes_read) // block_align
+                chunk = wav.readframes(min(_WAV_CHUNK_FRAMES, remaining_frames))
+                if not chunk or len(chunk) % block_align != 0:
+                    return False
+                bytes_read += len(chunk)
+        return bytes_read == expected_bytes
+    except (OSError, EOFError, wave.Error, ValueError):
+        return False
+
 
 class VoiceRecorder:
     """Voice recorder with platform-specific backends.
@@ -88,7 +141,6 @@ class VoiceRecorder:
         self._audio_path: Path | None = None
         self._script_path: Path | None = None
         self._arecord_backend: bool = False
-        self._sent_sigint: bool = False
 
     async def start(self) -> Path:
         if self._process is not None or self._microphone is not None:
@@ -127,12 +179,21 @@ class VoiceRecorder:
             self._cleanup_paths(output)
             raise
         try:
-            self._process = await asyncio.create_subprocess_exec(
-                *command,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
+            if self._arecord_backend:
+                self._process = await asyncio.create_subprocess_exec(
+                    *command,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env={**os.environ, "LC_ALL": "C"},
+                )
+            else:
+                self._process = await asyncio.create_subprocess_exec(
+                    *command,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
         except FileNotFoundError as exc:
             self._cleanup_paths(output)
             raise VoiceRecorderError("Voice recorder command not found.") from exc
@@ -174,6 +235,7 @@ class VoiceRecorder:
         self._process = None
         self._audio_path = None
         self._arecord_backend = False
+        sent_sigint = False
         try:
             if process.stdin is not None:
                 process.stdin.close()
@@ -181,29 +243,57 @@ class VoiceRecorder:
                 await asyncio.wait_for(process.wait(), timeout=1.5)
             except TimeoutError:
                 if arecord:
-                    process.send_signal(signal.SIGINT)
-                    self._sent_sigint = True
+                    if process.returncode is None:
+                        try:
+                            process.send_signal(signal.SIGINT)
+                        except OSError:
+                            pass
+                        else:
+                            sent_sigint = True
                 else:
                     process.terminate()
                 try:
                     await asyncio.wait_for(process.wait(), timeout=4.0)
                 except TimeoutError:
-                    process.terminate()
-                    await process.wait()
+                    if arecord:
+                        await self._reap_process_bounded(process)
+                        self._cleanup_paths(audio_path)
+                    else:
+                        process.terminate()
+                        await process.wait()
                     raise VoiceRecorderError("Voice recorder did not stop cleanly.")
+        except BaseException:
+            if arecord:
+                self._cleanup_paths(audio_path)
+            raise
         finally:
             self._cleanup_script()
 
-        if process.returncode not in {0, None} and not (
-            self._sent_sigint and process.returncode == -signal.SIGINT
+        returncode = process.returncode
+        stderr = ""
+        if arecord and sent_sigint and returncode == 1:
+            stderr = await self._read_stderr(process)
+            if not _stderr_is_arecord_interruption(stderr):
+                self._cleanup_paths(audio_path)
+                raise VoiceRecorderError(
+                    "Voice recording failed. Check your input device.",
+                    diagnostic=stderr,
+                )
+        elif returncode not in {0, None} and not (
+            arecord and sent_sigint and returncode == -signal.SIGINT
         ):
             stderr = await self._read_stderr(process)
             self._cleanup_paths(audio_path)
             raise VoiceRecorderError(
-                "Voice recording failed. Check your input device.", diagnostic=stderr
+                "Voice recording failed. Check your input device.",
+                diagnostic=stderr,
             )
 
-        if not audio_path.is_file() or audio_path.stat().st_size <= 44:
+        if arecord:
+            if not _is_valid_arecord_recording(audio_path):
+                self._cleanup_paths(audio_path)
+                raise VoiceRecorderError("No audio was recorded.")
+        elif not audio_path.is_file() or audio_path.stat().st_size <= 44:
             self._cleanup_paths(audio_path)
             raise VoiceRecorderError("No audio was recorded.")
         return audio_path
@@ -277,8 +367,34 @@ class VoiceRecorder:
         proc = process or self._process
         if proc is None or proc.stderr is None:
             return ""
-        data = await proc.stderr.read()
+        at_eof = getattr(proc.stderr, "at_eof", None)
+        if at_eof is None:
+            data = await proc.stderr.read(_STDERR_READ_LIMIT)
+        else:
+            chunks = bytearray()
+            while len(chunks) < _STDERR_READ_LIMIT:
+                chunk = await proc.stderr.read(_STDERR_READ_LIMIT - len(chunks))
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+                if at_eof():
+                    break
+            data = bytes(chunks)
         return data.decode("utf-8", errors="replace").strip()
+
+    async def _reap_process_bounded(
+        self,
+        process: asyncio.subprocess.Process,
+    ) -> None:
+        with contextlib.suppress(ProcessLookupError):
+            process.terminate()
+        try:
+            await asyncio.wait_for(process.wait(), timeout=2.0)
+        except TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(process.wait(), timeout=2.0)
 
     def _cleanup_script(self) -> None:
         if self._script_path is not None:

@@ -4,6 +4,7 @@
 **Owner:** David
 **Last updated:** 2026-12-22
 **Feature name:** **iTE Flow** (decided 2026-12-22; supersedes the working name "computer use" — see §0)
+**Platform scope:** **macOS only for now** (macOS 26+, Swift target `native/flow/`); Windows/Linux bodies are out of scope until further notice (§17)
 **Target machine:** MacBook Pro M4 Pro (Mac16,7), 14-core CPU / 20-core GPU, 24 GB, macOS 27.2
 **Related:**
 - `docs/design/computer-use-implementation-plan.md` — the earlier Jev-perception loop (2026-09-19; note: its claim that `computer_use/jev.py` exists is stale — `src/ite/computer_use/` is empty as of 2026-12-22)
@@ -13,7 +14,7 @@
 > **Licensing guardrail (carried forward, must keep):** `ite/` is MIT. The clone at
 > `ite/open-vibe-island/` is **GPLv3** and its docs say no Swift from it may enter this
 > repo. This plan borrows *ideas and public Apple API knowledge only*. The Swift code
-> below is a new, clean-room sub-project (`ite-flow/`), not a fork.
+> below is a new, clean-room Swift target (`native/flow/` inside this repo), not a fork.
 
 ---
 
@@ -29,13 +30,13 @@ Flow skills. "Computer use" stays the category word; **Flow** is the brand.
 |---|---|
 | **iTE Flow** / **Flow** | The feature, user-facing (always capital-F) |
 | **Flow session** | One live listening session (`off → live → hearing → thinking → acting → needs-you → done`) |
-| **Flow body** | The Swift app (`ite-flow.app`, `ite-flow/` repo) — the only process holding TCC permissions |
+| **Flow body** | The Swift app (`iTE Flow.app`, `native/flow/`) — the only process holding TCC permissions |
 | **Flow engine** | The Python daemon (`ite.flow`, `src/ite/flow/`, launched via `ite flow serve`) — reasoning only, zero permissions |
 | **Flow notch** / **Flow overlay** | The notch UI surfaces; the annotation layer |
 | **Flow skills** | Taught/replayed deterministic routines (§9.7) |
 
 **Identifiers (name applied to the proposals throughout):**
-- repo `ite-flow/`; bundle id `space.kiishi.ite.flow`
+- same `ite/` repo, Swift target under `native/flow/`; bundle id `live.kiishi.ite.flow`
 - socket `~/Library/Application Support/iTe/flow.sock`; audit dir `~/Library/Application Support/iTe/flow/audit/`; skills dir `…/iTe/flow/skills/`
 - config table `[flow]` (engine/planner/body choices); dictation's `[voice]` stays as is
 - CLI `ite flow` (`ite flow serve`, `ite flow status`, `ite flow doctor`); TUI slash `/flow`
@@ -203,7 +204,7 @@ Invariant: **mic hot iff state ∈ {live, hearing, thinking, acting, needs-you, 
 ## 5. System shape: body vs engine
 
 ```
-┌────────────────────────────── ite-flow.app (Swift 6, signed, non-sandboxed) ──────────────────────────────┐
+┌────────────────────────────── iTE Flow.app (Swift 6, signed, non-sandboxed) ─────────────────────────────┐
 │  NotchUI + Overlay (AppKit/SwiftUI/Core Animation)        Diagnostics: OSSignposter, JSONL audit, HUD  │
 │  Voice: AVAudioEngine → VAD → streaming ASR (EOU) → session FSM                                          │
 │  Eyes: ScreenCaptureKit → change gate → JPEG/HEVC keyframes → ring buffer; Vision OCR; AX snapshots      │
@@ -269,9 +270,9 @@ caller being trusted). Rules:
 
 ### 5.5 Licensing & repo boundary
 
-- New top-level sub-project `ite-flow/`, own git repository (same pattern as `ite-desktop/`), proposed bundle id `space.kiishi.ite.flow` (matches `space.kiishi.ite.desktop`).
-- No source copied from `ite/open-vibe-island/` (GPLv3). Its docs are read for notch geometry lessons and its socket bridge is an existing, separate protocol (iTE ↔ Open Island) — untouched by this plan.
-- Ideas that are public/obvious (a borderless `NSPanel` at `.statusBar` level, `NotchShape`-style concave corners, `safeAreaInsets` geometry) may be re-implemented from public AppKit knowledge; keep a short provenance note in `ite-flow/docs/`.
+- **Same repository, separate build target:** the Swift body lives in `ite/native/flow/` (SwiftPM package + scripts). It is *not* inside the Python package (`src/ite/`), so the PyPI wheel and non-macOS builds are unaffected, while body and engine ship from one release tag. Bundle id `live.kiishi.ite.flow` (reverse-DNS of `ite.kiishi.live`; the older `space.kiishi.ite.*` ids predate the live domain and are not the convention for Flow).
+- No source copied from `ite/open-vibe-island/` (GPLv3) — it is gitignored/untracked (`open-vibe-island/` in `.gitignore`), read only for geometry lessons and socket-bridge context. Keep a provenance note in `native/flow/docs/PROVENANCE.md`; a CI check rejects Swift files under `native/flow/` that match copied blocks or import that folder.
+- Ideas that are public/obvious (a borderless `NSPanel` at `.statusBar` level, `NotchShape`-style concave corners, `safeAreaInsets` geometry) may be re-implemented from public AppKit knowledge.
 
 ---
 
@@ -643,8 +644,13 @@ Capture defaults to **window-only or "target app + its windows"** where possible
 - No App Sandbox (AX of other apps, CGEvent posting, broad capture are incompatible) → **direct distribution only, not the Mac App Store**.
 - Developer ID Application certificate + notarization + hardened runtime from day one. Ad-hoc builds change the app's identity on every rebuild → TCC grants reset each time; fix the team/bundle id and install into `/Applications` for testing. This is the #1 avoidable time sink in projects like this.
 - Sparkle (or existing iTE update channel) for updates; updates signed and notarized; login item via `SMAppService` (off until enabled in onboarding).
-- Bundle id proposed `space.kiishi.ite.flow`; Info.plist usage strings (`NSMicrophoneUsageDescription`, `NSSpeechRecognitionUsageDescription` if applicable), `LSUIElement = true` (no Dock icon; settings reachable from notch right-click/expanded panel and via `ite-flow --settings`), `NSHighResolutionCapable`.
-- Deployment target **macOS 26.0** (SpeechAnalyzer, current SC APIs; user is on 27.2). macOS 15 fallback only if a real user base demands it.
+- Bundle id `live.kiishi.ite.flow`; Info.plist usage strings (`NSMicrophoneUsageDescription`, `NSSpeechRecognitionUsageDescription` if applicable), `LSUIElement = true` (no Dock icon; settings reachable from notch right-click/expanded panel and via `iTE Flow --settings`), `NSHighResolutionCapable`.
+- **How Flow ships to people who install iTE** (one release train, same version tag):
+  - **Standalone runtime (`curl -fsSL https://ite.kiishi.live/install.sh | bash`)**: on `darwin-*`, `build_runtime.py` includes the signed/notarized `iTE Flow.app` in the release manifest and archive; `install.sh` extracts the runtime to `~/.ite/app/` and copies/links the app to `~/Applications/iTE Flow.app`, then registers it with LaunchServices. `ite flow` launches the app; `ite flow doctor` verifies the handshake and permissions.
+  - **PyPI / pipx / uv (`pipx install ite-agent`)**: the wheel contains the Python engine (`src/ite/flow/`) but no `.app` (macOS-only binary, signing). `ite flow setup` downloads the same notarized, checksummed app from the manifest, verifies Apple code signature/notarization (`codesign`/`spctl`) and installs to `~/Applications/iTE Flow.app`. `ite flow serve` runs the Python daemon directly.
+  - **Engine resolution**: GUI apps don't inherit the shell `PATH`; `ite flow setup`/`install.sh` records the absolute `ite` executable path in Flow's config (`~/Library/Application Support/iTe/flow/config.json`), and the body spawns `<ite> flow serve --socket … --token …`. Handshake rejects version/protocol mismatch with "update iTE".
+  - **TCC stability**: because the app is Developer ID signed with a fixed bundle id, updates (Sparkle self-update or installer copy) keep Screen Recording/Accessibility/Microphone grants; ad-hoc dev builds must be installed under `~/Applications` with a stable dev cert or TCC resets on every rebuild.
+- Deployment target **macOS 26.0** (SpeechAnalyzer, current SC APIs; user is on 27.2). macOS only for now — no cross-platform abstractions, no Windows/Linux body. macOS 15 fallback only if a real user base demands it.
 
 ### 12.3 First-run experience (the 60-second "it works" loop)
 
@@ -658,7 +664,9 @@ Capture defaults to **window-only or "target app + its windows"** where possible
 
 ## 13. Performance budgets & measurement
 
-All numbers are **targets** to be confirmed by P0 spikes on this machine; only the laya MLX timings below were measured.
+All numbers are **targets** to be confirmed by P0 spikes on this machine; only the laya MLX timings and the S2 display baseline below were measured.
+
+**S2 display baseline (measured 2026-12-22 on this M4 Pro, macOS 27.2):** built-in Retina 2056×1329 pt @2x, 120 Hz; `NSScreen.safeAreaInsets.top = 38 pt`; `auxiliaryTopLeftArea` / `auxiliaryTopRightArea` = 918×38 pt at y = 1291 (i.e. the notch gap is 2056 − 2×918 = **220 pt** wide); `visibleFrame` height 1290. External display, Stage Manager, fullscreen, and auto-hidden menu bar still to be measured in S2.
 
 | Path | Budget (p50 / p95) | Measured how |
 |---|---|---|
@@ -698,34 +706,37 @@ Local model facts already measured on this M4 Pro (MLX, FP16, no compile/pad opt
 
 ---
 
-## 15. Repository layout & build (proposed)
+## 15. Repository layout & build (macOS-only)
 
 ```
-ite-flow/                          # new top-level sub-project, own git repo, MIT
-├─ AGENTS.md
-├─ Package.swift                  # SwiftPM, swift-tools 6.2, platforms: [.macOS(.v26)]
-├─ Sources/
-│  ├─ ITEMacApp/                  # @main, NSApplicationDelegate, LSUIElement wiring, menus
-│  ├─ NotchKit/                   # NotchGeometry, panels, SwiftUI surfaces, shapes, sounds, haptics
-│  ├─ VoiceKit/                   # AVAudioEngine graph, VAD, ASR engines (FluidAudio / SpeechAnalyzer), EOU, session FSM
-│  ├─ EyesKit/                    # SCStream manager, change gate, encoder, frame ring, Vision OCR
-│  ├─ HandsKit/                   # AX snapshots/actions, hit-test, CGEvent synth + tagging, event monitor,
-│  │                              #   executor actor, watchdogs, focus restore, mode lease
-│  ├─ PolicyKit/                  # action classes, confirm rules, capture scopes, allowlists, audit writer
-│  ├─ BrainLink/                  # Unix socket client, NDJSON, handshake/auth, engine supervisor
-│  ├─ DiagnosticsKit/             # OSSignposter wrappers, JSONL turn log, live HUD, replay recorder
-│  └─ SettingsUI/                 # settings window, permission doctor, endpoint config, model downloads
-├─ Tests/                         # unit, snapshot, fuzz, FSM, policy table
-├─ Scripts/
-│  ├─ build_app.sh                # assemble .app, Info.plist, icon, entitlements, codesign
-│  ├─ notarize.sh
-│  └─ tcc-reset-dev.sh
-└─ docs/                          # PROVENANCE.md (clean-room note), DESIGN.md (if needed beyond this file)
+ite/                               # existing MIT repo (no new repository)
+├─ src/ite/flow/                   # Python engine daemon (ships in the Python runtime)
+└─ native/flow/                    # Swift body (SwiftPM package; macOS-only build)
+   ├─ AGENTS.md
+   ├─ Package.swift                # SwiftPM, swift-tools 6.2, platforms: [.macOS(.v26)]
+   ├─ Sources/
+   │  ├─ ITEMacApp/                # @main, NSApplicationDelegate, LSUIElement wiring, menus
+   │  ├─ NotchKit/                 # NotchGeometry, panels, SwiftUI surfaces, shapes, sounds, haptics
+   │  ├─ VoiceKit/                 # AVAudioEngine graph, VAD, ASR engines (FluidAudio / SpeechAnalyzer), EOU, session FSM
+   │  ├─ EyesKit/                  # SCStream manager, change gate, encoder, frame ring, Vision OCR
+   │  ├─ HandsKit/                 # AX snapshots/actions, hit-test, CGEvent synth + tagging, event monitor,
+   │  │                           #   executor actor, watchdogs, focus restore, mode lease
+   │  ├─ PolicyKit/                # action classes, confirm rules, capture scopes, allowlists, audit writer
+   │  ├─ BrainLink/                # Unix socket client, NDJSON, handshake/auth, engine supervisor
+   │  ├─ DiagnosticsKit/           # OSSignposter wrappers, JSONL turn log, live HUD, replay recorder
+   │  └─ SettingsUI/               # settings window, permission doctor, endpoint config, model downloads
+   ├─ Tests/                       # unit, snapshot, fuzz, FSM, policy table
+   ├─ Scripts/
+   │  ├─ build_app.sh              # assemble iTE Flow.app, Info.plist, icon, entitlements, codesign
+   │  ├─ notarize.sh
+   │  └─ tcc-reset-dev.sh
+   └─ docs/                        # PROVENANCE.md (clean-room note)
 ```
 
-- Engine side is **not** built here: it lives in `ite/src/ite/flow/` (per prior conversations) and is launched by the body via a command that is still to be finalised (`ite flow serve --socket … --token …` or a bundled helper). The body must work end-to-end with the mock engine and with only instant grammar if the real engine is absent.
+- Engine side is **not** built here: it lives in `ite/src/ite/flow/` and is launched by the body as `<ite> flow serve --socket … --token …` (the absolute `ite` path is recorded at install/setup). The body must work end-to-end with the mock engine and with only instant grammar if the real engine is absent.
 - SwiftPM executable + shell build script (no Xcode project required to build; Xcode for Instruments/profiling). Sparkle via SPM for updates.
-- `AGENTS.md` in `ite-flow/` will carry: build, signing identity (never commit certs), TCC reset, test commands, the "no GPL source" rule.
+- CI: the existing `build-runtime.yml` gains a macOS sign/notarize job for `native/flow/` that publishes `iTE-Flow-<version>.zip` to the same release and `.github`-hosted manifest used by `install.sh`/`ite flow setup`. Signing credentials are GitHub secrets, never committed.
+- `native/flow/AGENTS.md` will carry: build, signing identity (never commit certs), TCC reset, test commands, the "no GPL source" rule.
 
 ---
 
@@ -785,11 +796,11 @@ Eval suite numbers, crash/soak sign-off, notarized release, update channel, docs
 2. **Default session-open hotkey** — Spotlight owns ⌘Space, input-source switching often owns ⌃Space, Raycast/Alfred use ⌥Space; propose `⌥⌘Space` or a single tap of a modifier, but it must be user-configurable.
 3. **Wake word** — is "click the notch / hotkey to open a session" acceptable for v1, with "Hey iTe" as a later opt-in? (It changes the addressee-gate work.)
 4. **Whole-desktop vs window-only capture default** — my recommendation: window/app scope by default, whole-desktop as an explicit per-session grant.
-5. **Engine launch contract** — `ite flow serve` launched by body, or bundled Python helper inside the `.app`? Affects distribution and onboarding.
-6. **Host app placement** — `ite-flow/` as a new top-level repo (recommended, matches `ite-desktop/`), or inside `ite/` as a sub-package? (Licensing says not inside `ite/`'s Python package; a sibling repo keeps it clean.)
+5. **Engine launch contract** — *(proposed)* body spawns `<ite> flow serve --socket … --token …`; `ite` path recorded at install; no bundled Python inside the `.app`. Confirm if pipx-only users without the standalone runtime should be supported via `ite flow setup` downloading the app, or standalone `install.sh` only.
+6. **Host app placement** — *(decided 2026-12-22)* same `ite/` repo under `native/flow/` (not in the Python package), shipped by the existing runtime installer + manifest; no new repo. Bundle id `live.kiishi.ite.flow`.
 7. **First eval workflows** — which 5 apps the first task suite should cover (my suggestion: Mail, Notes, Safari, Numbers, Finder).
 8. **Default planner** — inherit iTE's connected model (cloud or local), with the on-device option shown in the notch badge; confirm that's the default you want.
-9. **Menu-bar / app name** — is the `.app` called "iTE Flow" with the notch tooltip "Flow", and is `ite-flow/` (`space.kiishi.ite.flow`) the bundle you want, or a shorter product name?
+9. **Menu-bar / app name** — *(decided 2026-12-22)* `.app` is **iTE Flow.app**, notch tooltip "Flow", bundle id `live.kiishi.ite.flow`.
 
 ---
 
