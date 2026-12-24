@@ -33,6 +33,7 @@ from ite.ui.reup.tool_views import (
     shell_session_state,
     split_shell_payload,
 )
+from ite.ui.reup.widgets.state import TurnTiming
 
 
 class ReupCommandPaletteTests(unittest.TestCase):
@@ -3569,6 +3570,72 @@ class ReupCommandPaletteTests(unittest.TestCase):
         text = console.file.getvalue()
         self.assertIn("idle", text)
         self.assertNotIn("command running", text)
+
+    def test_running_shell_card_shows_live_loader_elapsed_time_and_rate(self) -> None:
+        app = self._app()
+        timing = TurnTiming(started_at=100.0)
+        timing.reported_output_tokens = 240
+        app._run_state().timing = timing
+        app._top_spinner_index = 2
+
+        def render() -> str:
+            _, body = app._build_shell_session_card_content(
+                name="shell",
+                arguments={"command": "sleep 120"},
+                metadata={
+                    "running": True,
+                    "status": "command_running",
+                    "command": "sleep 120",
+                },
+                payload="",
+                success=True,
+                exit_code=None,
+                animate_running=True,
+            )
+            console = Console(file=StringIO(), force_terminal=False, width=120)
+            console.print(body)
+            return console.file.getvalue()
+
+        with patch("ite.ui.reup._streaming.time.monotonic", return_value=112.0):
+            text = render()
+
+        self.assertIn("⠹ command running", text)
+        self.assertIn("12.0 s", text)
+        self.assertIn("20 t/s", text)
+        self.assertIn("No output yet", text)
+
+        app._top_spinner_index = 3
+        with patch("ite.ui.reup._streaming.time.monotonic", return_value=112.0):
+            next_text = render()
+        self.assertIn("⠸ command running", next_text)
+
+    def test_completed_shell_card_omits_live_loader_time_and_rate(self) -> None:
+        app = self._app()
+        timing = TurnTiming(started_at=100.0)
+        timing.reported_output_tokens = 240
+        app._run_state().timing = timing
+
+        with patch("ite.ui.reup._streaming.time.monotonic", return_value=112.0):
+            _, body = app._build_shell_session_card_content(
+                name="shell",
+                arguments={"command": "sleep 1"},
+                metadata={
+                    "running": False,
+                    "status": "exited",
+                    "command": "sleep 1",
+                    "duration_ms": 1000,
+                },
+                payload="done\n",
+                success=True,
+                exit_code=0,
+                animate_running=True,
+            )
+        console = Console(file=StringIO(), force_terminal=False, width=120)
+        console.print(body)
+        text = console.file.getvalue()
+        self.assertNotIn("command running", text)
+        self.assertNotIn("t/s", text)
+        self.assertIn("exited", text)
 
     def test_render_wait_subagent_running_card_shows_live_run_state(self) -> None:
         app = self._app()

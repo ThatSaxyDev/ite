@@ -60,7 +60,11 @@ from ite.voice import VoiceRecorder, VoiceRecorderError, transcribe_voice_file
 from .adapters.registry import StreamingCommandOutput, build_command_context
 from .widgets.prompt_area import ReupPromptTextArea
 from .widgets.message_row import UserMessageRow
-from .widgets.state import SessionRunState, ShellSessionCardState
+from .widgets.state import (
+    SessionRunState,
+    ShellSessionCardState,
+    format_turn_duration,
+)
 from .widgets.side_panels import CommandsSidePanel, HooksSidePanel, ChangeReviewSidePanel
 from .widgets.thread_switcher import ThreadSwitcherRow, ThreadSwitcherSidePanel
 from .widgets.tool_cards import CompactToolCard, ShellToolCard, ToolCardStack
@@ -109,6 +113,7 @@ from .tool_views import (
     render_text_payload,
     render_todo_payload,
     shell_session_state,
+    shell_spinner_frame,
     summarize_diff_hunk_ranges,
     summarize_mcp_success,
     summarize_subagent_goal,
@@ -1602,6 +1607,14 @@ class StreamingMixin:
         ]
 
 
+    def _shell_live_status_fields(self) -> tuple[str, str]:
+        timing = self._run_state().timing
+        if timing is None:
+            return "", ""
+        elapsed = max(0.0, time.monotonic() - timing.started_at)
+        return format_turn_duration(elapsed), timing.output_rate_label(elapsed)
+
+
     def _shell_card_icon_and_style(
         self,
         metadata: dict[str, Any] | None,
@@ -1761,9 +1774,15 @@ class StreamingMixin:
     ) -> tuple[Text, Any, Any, Group]:
         md = metadata if isinstance(metadata, dict) else {}
         icon, title_style = self._shell_card_icon_and_style(md, success=success)
-        running_suffix = ""
-        if animate_running and md.get("running") is True:
-            running_suffix = self._shell_status_suffix()
+        is_running = animate_running and (
+            md.get("running") is True or shell_session_state(md) == "command_running"
+        )
+        running_spinner = ""
+        live_elapsed = ""
+        live_rate = ""
+        if is_running:
+            running_spinner = shell_spinner_frame(self._top_spinner_index)
+            live_elapsed, live_rate = self._shell_live_status_fields()
 
         command_block: Any = Text("")
         command = (
@@ -1789,7 +1808,12 @@ class StreamingMixin:
             Text(""),
             indent_shell_block(
                 render_shell_meta_row(
-                    md, exit_code=exit_code, theme_variables=self._theme_tokens()
+                    md,
+                    exit_code=exit_code,
+                    theme_variables=self._theme_tokens(),
+                    live_spinner=running_spinner,
+                    live_elapsed=live_elapsed,
+                    live_rate=live_rate,
                 ),
                 width=shell_command_indent(icon=f"{icon} "),
             ),
@@ -1808,7 +1832,6 @@ class StreamingMixin:
             payload=display_payload,
             metadata=md,
             exit_code=exit_code,
-            running_suffix=running_suffix,
             theme_variables=self._theme_tokens(),
             detect=detect,
             max_lines=max_lines,
@@ -2419,12 +2442,15 @@ class StreamingMixin:
                     header=header, command=command_block, meta=meta_block, body=body
                 )
             else:
+                live_elapsed, live_rate = self._shell_live_status_fields()
                 card.update(
                     render_shell_running_card(
                         arguments,
                         cwd=self.config.cwd,
                         spinner_index=self._top_spinner_index,
                         theme_variables=self._theme_tokens(),
+                        elapsed_label=live_elapsed,
+                        rate_label=live_rate,
                     )
                 )
         elif name.startswith("subagent_"):

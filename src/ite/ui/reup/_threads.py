@@ -1012,11 +1012,14 @@ class ThreadsMixin:
                             body=body,
                         )
                     else:
+                        live_elapsed, live_rate = self._shell_live_status_fields()
                         card.update(
                             render_shell_running_card(
                                 args,
                                 cwd=self.config.cwd,
                                 spinner_index=self._top_spinner_index,
+                                elapsed_label=live_elapsed,
+                                rate_label=live_rate,
                             )
                         )
         for call_id in self._run_state().running_subagent_call_ids:

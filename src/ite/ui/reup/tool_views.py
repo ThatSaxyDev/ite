@@ -1857,6 +1857,9 @@ def render_shell_meta_row(
     *,
     exit_code: int | None,
     theme_variables: dict[str, str] | None = None,
+    live_spinner: str = "",
+    live_elapsed: str = "",
+    live_rate: str = "",
 ) -> Text:
     palette = render_palette(theme_variables)
     md = metadata if isinstance(metadata, dict) else {}
@@ -1876,7 +1879,18 @@ def render_shell_meta_row(
     running = md.get("running")
     if status or isinstance(running, bool):
         label, style_key = shell_session_status_label(md)
-        add(label, style=palette.get(style_key, palette["muted"]))
+        status_style = palette.get(style_key, palette["muted"])
+        if live_spinner and style_key == "primary":
+            if row.plain:
+                row.append("  •  ", style=palette["disabled"])
+            row.append(f"{live_spinner} ", style=f"bold {palette['primary']}")
+            row.append(label, style=status_style)
+        else:
+            add(label, style=status_style)
+    if live_elapsed:
+        add(live_elapsed)
+    if live_rate:
+        add(live_rate)
     if exit_code is not None:
         if exit_code == 0 and has_stderr:
             add("exit 0 (stderr present)", style=palette["warning"])
@@ -1914,6 +1928,8 @@ def render_shell_running_card(
     cwd: Path,
     spinner_index: int,
     theme_variables: dict[str, str] | None = None,
+    elapsed_label: str = "",
+    rate_label: str = "",
 ) -> Group:
     palette = render_palette(theme_variables)
     command = str(arguments.get("command", "")).strip()
@@ -1921,6 +1937,10 @@ def render_shell_running_card(
     header = Text()
     header.append(f"{shell_spinner_frame(spinner_index)} ", style=f"bold {palette['primary']}")
     header.append("Running in shell", style=f"bold {palette['fg']}")
+    if elapsed_label:
+        header.append(f"  ·  {elapsed_label}", style=palette["muted"])
+    if rate_label:
+        header.append(f"  ·  {rate_label}", style=palette["muted"])
     header.append("  live", style=palette["muted"])
     return Group(
         header,
@@ -1958,7 +1978,12 @@ def render_shell_result_payload(
         return blocks
 
     if not view.stdout and not view.stderr:
-        blocks.append(Text("No output", style=palette["muted"]))
+        blocks.append(
+            Text(
+                "No output yet" if running is True else "No output",
+                style=palette["muted"],
+            )
+        )
         return blocks
 
     def indent(renderable: Any) -> Any:
