@@ -254,6 +254,51 @@ class LLMClientTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(post.await_args.args[1]["temperature"], 1.0)
 
+    async def test_cloud_requests_use_configured_max_output_tokens_over_defaults(self) -> None:
+        messages = [{"role": "user", "content": "hello"}]
+        session = object()
+        streamed: list[dict] = []
+
+        async def stream(_session, payload):
+            streamed.append(payload)
+            yield StreamEvent(type=StreamEventType.MESSAGE_COMPLETE, reasoning_content="working")
+
+        def _client(model_name: str, *, source_kind: str = "bundled", max_output_tokens=None):
+            config = Config(
+                model={
+                    "name": model_name,
+                    "source_kind": source_kind,
+                    "max_output_tokens": max_output_tokens,
+                }
+            )
+            return LLMClient(config)
+
+        cases = [
+            ("subq-savant-1.5", "bundled", None, 32_768),
+            ("deepseek-v4-pro", "bundled", None, 8_192),
+            ("moonshotai/kimi-k2.5", "bundled", None, 4_096),
+            ("subq-savant-1.5", "bundled", 16_384, 16_384),
+            ("subq-savant-1.5", "bundled", 65_536, 65_536),
+        ]
+        for model_name, source_kind, max_output_tokens, expected in cases:
+            client = _client(
+                model_name,
+                source_kind=source_kind,
+                max_output_tokens=max_output_tokens,
+            )
+            with (
+                patch.object(client, "_resolve_cloud_session", return_value=session),
+                patch.object(client, "_stream_cloud_inference_events", side_effect=stream),
+            ):
+                streamed.clear()
+                _ = [event async for event in client._cloud_chat_completion(messages)]
+            self.assertEqual(streamed[0]["maxTokens"], expected, model_name)
+            self.assertEqual(
+                client.cloud_agent_max_output_tokens(),
+                expected,
+                model_name,
+            )
+
     async def test_cloud_stream_falls_back_to_plain_payload_for_old_api(self) -> None:
         captured: list[dict] = []
         config = self._bundled_config()

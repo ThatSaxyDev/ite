@@ -425,6 +425,7 @@ class HeadlessRuntimeHost:
                 options.extend(
                     {"name": name, "label": bundled_model_display_label(name, item.get("label")), "source": "bundled",
                      "context_window": item.get("context_window") or 0,
+                     "max_output_tokens": item.get("max_output_tokens") or 0,
                      "unavailable": (item.get("unavailable_reason") or "Unavailable") if item.get("available") is False else "",
                      "capabilities": [str(cap) for cap in item.get("capabilities") or [] if isinstance(cap, str)]}
                     for name, item in self._desktop_models.items()
@@ -657,6 +658,10 @@ class HeadlessRuntimeHost:
             self.config.model.source_kind = source
             self.config.model.context_window = int(item.get("context_window") or DEFAULT_CONTEXT_WINDOW)
             self.config.model.context_window_source = item.get("context_window_source")
+            max_output = item.get("max_output_tokens")
+            self.config.model.max_output_tokens = (
+                int(max_output) if isinstance(max_output, int) and max_output > 0 else None
+            )
             capabilities = item.get("capabilities")
             self.config.model.supports_vision = (
                 "vision" in capabilities if isinstance(capabilities, list)
@@ -680,6 +685,7 @@ class HeadlessRuntimeHost:
                 model_name=self.config.model_name,
                 context_window=self.config.model.context_window,
                 context_window_source=self.config.model.context_window_source,
+                max_output_tokens=self.config.model.max_output_tokens,
                 source_kind=self.config.model.source_kind,
                 reasoning_effort=self.config.model.reasoning_effort,
             )

@@ -1932,6 +1932,7 @@ class Agent:
                     controlled_response_text,
                 )
                 incomplete_response_prefix = ""
+            reasoning_only_reply = bool(str(reasoning_content or "").strip())
             if session.learning.enabled:
                 from ite.agent.learning import contains_implementation
 
@@ -2017,16 +2018,51 @@ class Agent:
                 session.context_manager.microcompact_tool_outputs()
                 session.context_manager.prune_tool_outputs()
                 if not has_visible_response and not session.plan_mode_enabled:
+                    normalized_finish_reason = str(finish_reason or "").strip().lower()
+                    output_budget_exhausted = (
+                        normalized_finish_reason in {"length", "max_tokens"}
+                    )
                     if empty_reply_retries < 2:
                         empty_reply_retries += 1
-                        session.context_manager.add_system_message(
-                            "The previous assistant reply was empty. Continue the task now. "
-                            "Either call the next required tool or provide a concise completion summary."
-                        )
+                        if reasoning_only_reply:
+                            if output_budget_exhausted:
+                                session.context_manager.add_system_message(
+                                    "The previous assistant reply used its entire output "
+                                    "budget on internal reasoning and produced no visible "
+                                    "answer or tool call. Reply now with the final answer "
+                                    "directly, with no further internal reasoning. Either "
+                                    "call the next required tool or provide a concise "
+                                    "completion summary."
+                                )
+                            else:
+                                session.context_manager.add_system_message(
+                                    "The previous assistant reply contained only internal "
+                                    "reasoning and no visible answer or tool call. Reply "
+                                    "now with the final answer directly. Either call the "
+                                    "next required tool or provide a concise completion "
+                                    "summary."
+                                )
+                        else:
+                            session.context_manager.add_system_message(
+                                "The previous assistant reply was empty. Continue the task now. "
+                                "Either call the next required tool or provide a concise completion summary."
+                            )
                         continue
-                    yield AgentEvent.agent_error(
-                        "The model stopped without responding after tool execution."
-                    )
+                    if reasoning_only_reply and output_budget_exhausted:
+                        yield AgentEvent.agent_error(
+                            "The model used its entire output budget on internal reasoning "
+                            "without producing an answer. Raise the model's maximum output "
+                            "tokens or lower the reasoning effort."
+                        )
+                    elif reasoning_only_reply:
+                        yield AgentEvent.agent_error(
+                            "The model produced only internal reasoning without an answer "
+                            "or tool call. Lower the reasoning effort or try a shorter request."
+                        )
+                    else:
+                        yield AgentEvent.agent_error(
+                            "The model stopped without responding after tool execution."
+                        )
                     return
                 if session.plan_mode_enabled:
                     if session.plan_phase != "executing":

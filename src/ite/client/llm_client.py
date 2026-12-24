@@ -51,6 +51,7 @@ LEGACY_BUNDLED_MODEL_ALIASES: dict[str, str] = {
 
 CLOUD_AGENT_MAX_TOKENS_DEFAULT = 4_096
 CLOUD_AGENT_MAX_TOKENS_DEEPSEEK = 8_192
+CLOUD_AGENT_MAX_TOKENS_SAVANT = 32_768
 CLOUD_TEXT_MAX_TOKENS = 1_200
 CLOUD_RESPONSE_HEADERS_TIMEOUT = 12.0
 
@@ -306,10 +307,21 @@ class LLMClient:
                 return candidate
         return ""
 
+    def _configured_max_output_tokens(self) -> int:
+        raw = getattr(self.config.model, "max_output_tokens", None)
+        if isinstance(raw, int) and raw > 0:
+            return raw
+        return 0
+
     def _cloud_agent_max_tokens(self, model_name: str) -> int:
         normalized = model_name.strip().lower()
+        configured = self._configured_max_output_tokens()
+        if configured:
+            return configured
         if _is_deepseek_model_name(normalized):
             return CLOUD_AGENT_MAX_TOKENS_DEEPSEEK
+        if is_subq_savant_model(model_name) or is_subq_savant_model(self.config.model_name):
+            return CLOUD_AGENT_MAX_TOKENS_SAVANT
         return CLOUD_AGENT_MAX_TOKENS_DEFAULT
 
     def cloud_agent_max_output_tokens(self) -> int | None:

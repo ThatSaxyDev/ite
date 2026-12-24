@@ -1027,6 +1027,7 @@ class ComposerMixin:
             model_name=self.config.model_name,
             context_window=self.config.model.context_window,
             context_window_source=self.config.model.context_window_source,
+            max_output_tokens=self.config.model.max_output_tokens,
             source_kind=self.config.model.source_kind,
             reasoning_effort=result,
             cloud_auth_enabled=self.config.cloud_auth_enabled,

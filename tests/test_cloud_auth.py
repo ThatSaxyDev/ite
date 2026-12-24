@@ -300,6 +300,37 @@ class CloudAuthTests(unittest.TestCase):
             "Local bundled provider returned 500.",
         )
 
+    def test_get_bundled_models_exposes_policy_max_output_tokens(self) -> None:
+        payload = {
+            "ok": True,
+            "models": [
+                {
+                    "modelName": "subq-savant-1.5",
+                    "label": "SubQ Savant 1.5",
+                    "provider": "Bundled",
+                    "contextWindow": 4000000,
+                    "policy": {
+                        "maxOutputTokens": 32768,
+                        "requestsPerMinute": 30,
+                        "requestsPerHour": 300,
+                    },
+                }
+            ],
+        }
+
+        with patch("ite.cloud.auth._load_cloud_session", return_value=self.session), patch(
+            "ite.cloud.auth._get_json",
+            side_effect=[
+                (200, {"ok": True}),
+                (200, {"ok": True, "entitlements": {"bundledInference": True}}),
+                (200, payload),
+            ],
+        ):
+            models = get_bundled_models(self.config)
+
+        self.assertEqual(len(models), 1)
+        self.assertEqual(models[0]["max_output_tokens"], 32768)
+
     def test_remote_companion_access_uses_explicit_entitlement(self) -> None:
         with patch("ite.cloud.auth._load_cloud_session", return_value=self.session), patch(
             "ite.cloud.auth._get_json",

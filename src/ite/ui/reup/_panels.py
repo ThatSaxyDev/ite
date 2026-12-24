@@ -269,6 +269,13 @@ class PanelsMixin:
             )
         ) or "fallback_default"
         next_source_kind = selected_item_source_kind or selected_source_kind
+        next_max_output_tokens = (
+            int(selected_item.get("max_output_tokens"))
+            if selected_item
+            and isinstance(selected_item.get("max_output_tokens"), int)
+            and int(selected_item.get("max_output_tokens")) > 0
+            else None
+        )
         old_model = self.config.model_name
         next_reasoning_effort = self.config.model.reasoning_effort
         subq_selection = is_subq_savant_model(selected)
@@ -286,6 +293,7 @@ class PanelsMixin:
                 model_name=selected,
                 context_window=next_context_window,
                 context_window_source=next_context_window_source,
+                max_output_tokens=next_max_output_tokens,
                 source_kind=next_source_kind or None,
                 reasoning_effort=next_reasoning_effort if subq_selection or catalog_reasoning else None,
                 cloud_auth_enabled=self.config.cloud_auth_enabled,
@@ -302,6 +310,7 @@ class PanelsMixin:
         self.config.model.reasoning_effort = next_reasoning_effort
         self.config.model.context_window = next_context_window
         self.config.model.context_window_source = next_context_window_source
+        self.config.model.max_output_tokens = next_max_output_tokens
         self.config.model.source_kind = next_source_kind or None
         self.config.model.supports_vision = self._resolve_model_vision_support(
             selected, source_kind=next_source_kind
@@ -370,6 +379,7 @@ class PanelsMixin:
             *,
             context_window: int | None = None,
             context_window_source: str | None = None,
+            max_output_tokens: int | None = None,
             capabilities: list[str] | None = None,
             available: bool = True,
             unavailable_reason: str = "",
@@ -389,6 +399,7 @@ class PanelsMixin:
                 "provider": provider,
                 "context_window": context_window,
                 "context_window_source": context_window_source,
+                "max_output_tokens": max_output_tokens,
                 "capabilities": capabilities,
                 "available": available,
                 "unavailable_reason": unavailable_reason,
@@ -475,6 +486,12 @@ class PanelsMixin:
                     item.get("context_window_source") or ""
                 ).strip()
                 or None,
+                max_output_tokens=(
+                    int(item.get("max_output_tokens"))
+                    if isinstance(item.get("max_output_tokens"), int)
+                    and int(item.get("max_output_tokens")) > 0
+                    else None
+                ),
                 capabilities=(
                     item.get("capabilities")
                     if isinstance(item.get("capabilities"), list)

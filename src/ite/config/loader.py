@@ -503,6 +503,7 @@ def save_system_config(
     *,
     context_window: int | None = None,
     context_window_source: str | None = None,
+    max_output_tokens: int | None = None,
     source_kind: str | None = None,
     reasoning_effort: str | None = None,
     cloud_auth_enabled: bool | None = None,
@@ -533,6 +534,10 @@ def save_system_config(
         model_config["context_window_source"] = str(context_window_source).strip()
     else:
         model_config.pop("context_window_source", None)
+    if max_output_tokens is not None and max_output_tokens > 0:
+        model_config["max_output_tokens"] = int(max_output_tokens)
+    else:
+        model_config.pop("max_output_tokens", None)
     if source_kind:
         model_config["source_kind"] = str(source_kind).strip()
     else:

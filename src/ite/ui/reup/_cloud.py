@@ -426,6 +426,13 @@ class CloudMixin:
                         self.config.model.context_window = api_window
                     if self.config.model.context_window_source != context_window_source:
                         self.config.model.context_window_source = context_window_source
+                    api_max_output = item.get("max_output_tokens")
+                    if (
+                        isinstance(api_max_output, int)
+                        and api_max_output > 0
+                        and self.config.model.max_output_tokens != api_max_output
+                    ):
+                        self.config.model.max_output_tokens = api_max_output
                     if self.agent and self.agent.session:
                         session_config = getattr(self.agent.session, "config", None)
                         if (
@@ -437,6 +444,8 @@ class CloudMixin:
                             session_config.model.context_window_source = (
                                 context_window_source
                             )
+                            if isinstance(api_max_output, int) and api_max_output > 0:
+                                session_config.model.max_output_tokens = api_max_output
                 break
 
 
@@ -889,11 +898,15 @@ class CloudMixin:
             return
         try:
             api_window = None
+            api_max_output = None
             for item in self._bundled_models_cache:
                 if str(item.get("model_name") or "").strip() == canonical_model:
                     window = item.get("context_window")
                     if isinstance(window, int) and window > 0:
                         api_window = window
+                    max_output = item.get("max_output_tokens")
+                    if isinstance(max_output, int) and max_output > 0:
+                        api_max_output = max_output
                     break
             save_system_config(
                 api_key=self.config.api_key or "",
@@ -909,6 +922,7 @@ class CloudMixin:
                     ).strip()
                     or "fallback_default"
                 ),
+                max_output_tokens=api_max_output,
                 source_kind="bundled",
                 cloud_auth_enabled=self.config.cloud_auth_enabled,
                 cloud_api_url=self.config.cloud_api_url,
@@ -924,6 +938,8 @@ class CloudMixin:
         if api_window is not None:
             self.config.model.context_window = api_window
             self.config.model.context_window_source = "bundled_provider_api"
+        if api_max_output is not None:
+            self.config.model.max_output_tokens = api_max_output
 
 
     def _schedule_usage_meta_refresh_for_cloud_model(self) -> None:
@@ -1735,6 +1751,9 @@ class CloudMixin:
             session_config.model.context_window = self.config.model.context_window
             session_config.model.context_window_source = (
                 self.config.model.context_window_source
+            )
+            session_config.model.max_output_tokens = (
+                self.config.model.max_output_tokens
             )
             session_config.model.source_kind = self.config.model.source_kind
             session_config.model.supports_vision = self.config.model.supports_vision

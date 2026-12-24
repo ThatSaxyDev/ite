@@ -422,6 +422,31 @@ class _ReasoningToolReplayClient:
         yield StreamEvent(type=StreamEventType.MESSAGE_COMPLETE, finish_reason="stop")
 
 
+class _ReasoningOnlyBudgetClient:
+    def __init__(self, finish_reason: str = "length") -> None:
+        self.calls = 0
+        self.finish_reason = finish_reason
+        self.request_system_messages: list[list[str]] = []
+
+    async def close(self) -> None:
+        return None
+
+    async def chat_completion(self, messages, tools=None, stream=True):
+        self.calls += 1
+        self.request_system_messages.append(
+            [
+                str(message.get("content") or "")
+                for message in messages
+                if isinstance(message, dict) and str(message.get("role") or "") == "system"
+            ]
+        )
+        yield StreamEvent(
+            type=StreamEventType.MESSAGE_COMPLETE,
+            finish_reason=self.finish_reason,
+            reasoning_content="I am still reasoning about the task.",
+        )
+
+
 class AgentToolRecoveryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -737,6 +762,51 @@ class AgentEmptyReplyRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 event.type == AgentEventType.TEXT_COMPLETE
                 and event.data.get("content") == "Finished the task."
                 for event in events
+            )
+        )
+
+    async def test_reasoning_only_reply_with_length_finish_retries_then_reports_budget_error(self) -> None:
+        fake_client = _ReasoningOnlyBudgetClient(finish_reason="length")
+        self.agent.session.client = fake_client
+
+        events = [event async for event in self.agent.run("do the task")]
+
+        self.assertEqual(fake_client.calls, 3)
+        errors = [event for event in events if event.type == AgentEventType.AGENT_ERROR]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(
+            errors[0].data["error"],
+            "The model used its entire output budget on internal reasoning "
+            "without producing an answer. Raise the model's maximum output "
+            "tokens or lower the reasoning effort.",
+        )
+        retry_messages = fake_client.request_system_messages[1:]
+        self.assertEqual(len(retry_messages), 2)
+        for messages in retry_messages:
+            self.assertTrue(
+                any("used its entire output budget on internal reasoning" in m for m in messages)
+            )
+            self.assertFalse(any("The previous assistant reply was empty" in m for m in messages))
+
+    async def test_reasoning_only_reply_without_length_uses_reasoning_retry_message(self) -> None:
+        fake_client = _ReasoningOnlyBudgetClient(finish_reason="stop")
+        self.agent.session.client = fake_client
+
+        events = [event async for event in self.agent.run("do the task")]
+
+        self.assertEqual(fake_client.calls, 3)
+        errors = [event for event in events if event.type == AgentEventType.AGENT_ERROR]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(
+            errors[0].data["error"],
+            "The model produced only internal reasoning without an answer "
+            "or tool call. Lower the reasoning effort or try a shorter request.",
+        )
+        retry_messages = fake_client.request_system_messages[1:]
+        self.assertTrue(
+            all(
+                any("contained only internal reasoning" in m for m in messages)
+                for messages in retry_messages
             )
         )
 

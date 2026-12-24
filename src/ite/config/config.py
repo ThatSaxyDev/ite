@@ -30,6 +30,7 @@ class ModelConfig(BaseModel):
     temperature: float = Field(default=1, ge=0.0, le=2.0)
     context_window: int = DEFAULT_CONTEXT_WINDOW
     context_window_source: str | None = None
+    max_output_tokens: int | None = None
     source_kind: str | None = None
     supports_vision: bool = True
     reasoning_effort: str | None = None

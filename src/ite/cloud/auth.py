@@ -796,6 +796,15 @@ def _parse_bundled_models(payload: dict[str, Any]) -> list[dict[str, Any]]:
         if not model_name:
             continue
         capabilities = item.get("capabilities")
+        policy = item.get("policy")
+        max_output_tokens_raw = (
+            policy.get("maxOutputTokens") if isinstance(policy, dict) else None
+        )
+        max_output_tokens = (
+            int(max_output_tokens_raw)
+            if isinstance(max_output_tokens_raw, int) and max_output_tokens_raw > 0
+            else None
+        )
         bundled.append(
             {
                 "model_name": model_name,
@@ -805,6 +814,7 @@ def _parse_bundled_models(payload: dict[str, Any]) -> list[dict[str, Any]]:
                 "context_window_source": "bundled_provider_api"
                 if context_window
                 else None,
+                "max_output_tokens": max_output_tokens,
                 "capabilities": capabilities
                 if isinstance(capabilities, list)
                 else None,
