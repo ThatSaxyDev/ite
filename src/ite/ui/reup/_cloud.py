@@ -85,7 +85,8 @@ BUNDLED_CONTEXT_WINDOWS: dict[str, int] = {
     "claude-sonnet-4-5-20250929": 200_000,
 }
 
-CLOUD_STATUS_TIMEOUT_SEC = 6.0
+CLOUD_STATUS_TIMEOUT_SEC = 10.0
+CLOUD_STATUS_TASK_MAX_AGE_SEC = 30.0
 CLOUD_NETWORK_ONLINE_PROBE_INTERVAL_SEC = 30.0
 CLOUD_NETWORK_OFFLINE_FAILURE_THRESHOLD = 3
 
@@ -453,8 +454,10 @@ class CloudMixin:
         try:
             summary = await self._cloud_status_request("usage", get_usage_summary, self.config)
         except Exception:
-            self._set_usage_summary_cache(None)
-            return None
+            # Keep the last known usage visible through transient network/DNS
+            # failures; a successful request below (including an explicit None)
+            # remains authoritative.
+            return self._usage_summary_cache
         self._set_usage_summary_cache(summary)
         return summary
 
@@ -484,20 +487,47 @@ class CloudMixin:
         self._activity_cache = payload
 
 
+    def _active_cloud_status_task(self, key: str) -> asyncio.Task[Any] | None:
+        """Return the in-flight task for *key*, replacing truly stuck workers.
+
+        Normal callers share one request per key so refreshes cannot pile up.
+        A worker blocked inside a system resolver can outlive its transport
+        deadline, though; after a few seconds it is detached and cancelled so
+        the key cannot stay poisoned for the rest of the process lifetime.
+        """
+        task = self._cloud_status_tasks.get(key)
+        if task is None:
+            return None
+        started_at = self._cloud_status_started_at.get(key, 0.0)
+        stale = (
+            started_at > 0.0
+            and time.monotonic() - started_at >= CLOUD_STATUS_TASK_MAX_AGE_SEC
+        )
+        if not task.done() and not stale:
+            return task
+        if self._cloud_status_tasks.get(key) is task:
+            self._cloud_status_tasks.pop(key, None)
+            self._cloud_status_started_at.pop(key, None)
+        if not task.done():
+            task.cancel()
+        return None
+
     async def _cloud_status_request(self, key: str, function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """Bound UI waiting; retain unfinished transports to prevent retry pileups."""
         from ite.cloud.request_budget import run_status_request_async
 
         if self._cloud_status_closed:
             raise asyncio.CancelledError
-        task = self._cloud_status_tasks.get(key)
-        if task is None or task.done():
+        task = self._active_cloud_status_task(key)
+        if task is None:
             task = asyncio.create_task(run_status_request_async(function, *args, **kwargs))
             self._cloud_status_tasks[key] = task
+            self._cloud_status_started_at[key] = time.monotonic()
 
             def finished(completed: asyncio.Task[Any]) -> None:
                 if self._cloud_status_tasks.get(key) is completed:
                     self._cloud_status_tasks.pop(key, None)
+                    self._cloud_status_started_at.pop(key, None)
                 if not completed.cancelled():
                     completed.exception()
 
@@ -511,7 +541,7 @@ class CloudMixin:
         try:
             result = await self._cloud_status_request("plan", get_cloud_entitlements_result, self.config, allow_cached=False)
         except Exception:
-            self._handle_cloud_network_unreachable(immediate=True)
+            self._handle_cloud_network_unreachable()
             return
         state = str(getattr(result.auth, "state", "") or "")
         if state == CloudSessionState.NO_ENTITLEMENT:
@@ -522,7 +552,7 @@ class CloudMixin:
             self._apply_cloud_auth_status(result.auth)
             return
         if state == CloudSessionState.NETWORK_ERROR:
-            self._handle_cloud_network_unreachable(immediate=True)
+            self._handle_cloud_network_unreachable()
             return
         if not result.auth.is_valid:
             self._set_account_plan_badge_state(None, unavailable=True)
@@ -531,7 +561,10 @@ class CloudMixin:
         if not getattr(result, "metadata_available", True):
             # A valid bearer token alone does not establish a Free plan. The
             # account metadata request may have failed after authentication.
-            self._set_account_plan_badge_state(None, unavailable=True)
+            if self._account_plan_is_pro is None:
+                self._set_account_plan_badge_state(None, unavailable=True)
+            else:
+                self._handle_cloud_network_unreachable()
             self._set_cloud_user_profile(result.user)
             return
         entitlements = result.entitlements
@@ -598,8 +631,8 @@ class CloudMixin:
             return False
         if self._cloud_network_probe_in_flight:
             return False
-        pending = self._cloud_status_tasks.get("probe")
-        if pending is not None and not pending.done():
+        pending = self._active_cloud_status_task("probe")
+        if pending is not None:
             return False
         if self._cloud_signed_out:
             return self._cloud_network_watch_enabled
@@ -910,7 +943,8 @@ class CloudMixin:
             summary = await self._cloud_status_request("usage", get_usage_summary, self.config)
             self._set_usage_summary_cache(summary)
         except Exception:
-            self._set_usage_summary_cache(None)
+            # Transient status failures must not erase the last known usage.
+            return
         finally:
             self._usage_refresh_in_flight = False
 

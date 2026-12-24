@@ -5,7 +5,7 @@ from typing import Any
 
 
 def is_subq_savant_model(model_name: str) -> bool:
-    return model_name.strip().lower() == "subq-savant-1.4"
+    return model_name.strip().lower() in {"subq-savant-1.4", "subq-savant-1.5"}
 
 
 def subq_reasoning_effort(value: str | None) -> str:

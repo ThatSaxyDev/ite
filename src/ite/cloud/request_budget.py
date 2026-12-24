@@ -12,12 +12,16 @@ from typing import Any, TypeVar, cast
 
 T = TypeVar("T")
 
+STATUS_REQUEST_DEADLINE_SEC = 12.0
+STATUS_REQUEST_TIMEOUT_SEC = 4.0
+STATUS_REQUEST_RETRIES = 1
+
 
 @dataclass(frozen=True)
 class RequestBudget:
     deadline: float
-    timeout: float = 2.0
-    retries: int = 0
+    timeout: float = STATUS_REQUEST_TIMEOUT_SEC
+    retries: int = STATUS_REQUEST_RETRIES
     cancelled: threading.Event | None = None
 
 
@@ -39,7 +43,9 @@ def http_settings(default_timeout: float, default_retries: int) -> tuple[float, 
 
 
 def run_status_request(function: Callable[..., T], *args: Any, **kwargs: Any) -> T:
-    token = _request_budget.set(RequestBudget(deadline=time.monotonic() + 5.0))
+    token = _request_budget.set(
+        RequestBudget(deadline=time.monotonic() + STATUS_REQUEST_DEADLINE_SEC)
+    )
     try:
         return function(*args, **kwargs)
     finally:
@@ -51,9 +57,9 @@ async def run_status_request_async(
 ) -> T:
     """Run disposable status reads without holding Python's executor open on exit.
 
-    Cancelling an asyncio task cannot interrupt urllib or DNS in a worker thread.
-    A daemon worker lets shutdown proceed; the cancellation flag prevents it from
-    starting another HTTP request if its current transport later returns.
+    Cancelling an asyncio task cannot interrupt a socket or DNS lookup in a worker
+    thread. A daemon worker lets shutdown proceed; the cancellation flag prevents
+    it from starting another HTTP request if its current transport later returns.
     """
     loop = asyncio.get_running_loop()
     future: asyncio.Future[T] = loop.create_future()
@@ -69,7 +75,10 @@ async def run_status_request_async(
 
     def work() -> None:
         token = _request_budget.set(
-            RequestBudget(deadline=time.monotonic() + 5.0, cancelled=cancelled)
+            RequestBudget(
+                deadline=time.monotonic() + STATUS_REQUEST_DEADLINE_SEC,
+                cancelled=cancelled,
+            )
         )
         result = None
         error = None

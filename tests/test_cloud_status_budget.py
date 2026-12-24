@@ -12,8 +12,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
-from urllib.error import URLError
 
+import httpx
 from textual.widgets import Static, TextArea
 
 from ite.cloud import auth
@@ -139,26 +139,34 @@ class CloudStatusBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("TERMINAL_RETURNED", result.stdout)
 
-    def test_status_transport_is_fast_and_normal_retry_policy_is_unchanged(self):
+    def test_status_transport_budget_and_normal_retry_policy_are_unchanged(self):
         for function, args in (
             (auth._get_json, ("https://offline.example.test",)),
             (auth._post_json, ("https://offline.example.test", {})),
         ):
             with (
                 patch(
-                    "ite.cloud.auth.urlopen", side_effect=URLError("refused")
+                    "ite.cloud.auth._request_json",
+                    side_effect=httpx.ConnectError("refused"),
                 ) as request,
                 patch("ite.cloud.auth.time.sleep") as sleep,
             ):
                 with self.assertRaises(auth.CloudConnectionError):
                     run_status_request(function, *args)
-                self.assertEqual(request.call_count, 1)
-                self.assertLessEqual(request.call_args.kwargs["timeout"], 2.0)
-                sleep.assert_not_called()
+                self.assertEqual(request.call_count, 2)
+                self.assertTrue(
+                    all(
+                        call.kwargs["timeout"] <= 4.0
+                        for call in request.call_args_list
+                    )
+                )
+                sleep.assert_called_once()
                 request.reset_mock()
+                sleep.reset_mock()
                 with self.assertRaises(auth.CloudConnectionError):
                     function(*args)
                 self.assertEqual(request.call_count, 11)
+                self.assertEqual(sleep.call_count, 10)
                 self.assertEqual(http_settings(10, 10), (10, 10))
 
     def test_expired_request_budget_prevents_more_transport_calls(self):
@@ -198,7 +206,7 @@ class CloudStatusBudgetTests(unittest.IsolatedAsyncioTestCase):
                 ).metadata_available
             )
 
-    async def test_unknown_plan_probes_and_cached_plan_fails_promptly(self):
+    async def test_transient_plan_failures_preserve_badge_until_threshold(self):
         app = ReupApp(Config())
         self.assertTrue(app._should_probe_cloud_network_recovery())
         app._account_plan_is_pro = True
@@ -212,12 +220,37 @@ class CloudStatusBudgetTests(unittest.IsolatedAsyncioTestCase):
                 "ite.ui.reup._cloud.get_cloud_entitlements_result", return_value=network
             ),
             patch.object(app, "refresh_header"),
-            patch.object(app, "post_notice"),
+            patch.object(app, "post_notice") as post_notice,
         ):
+            await app._refresh_account_plan_badge()
+            self.assertFalse(app._account_plan_unavailable)
+            self.assertIn("Pro", app._plan_badge_renderable().plain)
+            await app._refresh_account_plan_badge()
+            self.assertFalse(app._account_plan_unavailable)
+            self.assertIn("Pro", app._plan_badge_renderable().plain)
+            post_notice.assert_not_called()
             await app._refresh_account_plan_badge()
         self.assertTrue(app._account_plan_unavailable)
         self.assertIn("Offline", app._plan_badge_renderable().plain)
+        post_notice.assert_called_once()
         self.assertTrue(app._should_probe_cloud_network_recovery())
+
+    async def test_transient_usage_failure_preserves_cached_summary(self):
+        app = ReupApp(Config())
+        summary = {
+            "quotas": {"fiveHour": {"usedUsdCents": 20, "capUsdCents": 100}}
+        }
+        app._usage_summary_cache = summary
+        app._usage_remaining_percent = 80
+        failure = auth.CloudConnectionError("offline")
+        with patch.object(app, "_cloud_status_request", side_effect=failure):
+            self.assertEqual(await app._refresh_usage_summary_cache(), summary)
+        self.assertIs(app._usage_summary_cache, summary)
+        self.assertEqual(app._usage_remaining_percent, 80)
+        with patch.object(app, "_cloud_status_request", side_effect=failure):
+            await app._refresh_usage_meta()
+        self.assertIs(app._usage_summary_cache, summary)
+        self.assertEqual(app._usage_remaining_percent, 80)
 
     async def test_stalled_transport_deadline_and_single_flight(self):
         app = ReupApp(Config())
@@ -256,6 +289,52 @@ class CloudStatusBudgetTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0)
                 self.assertNotIn("plan", app._cloud_status_tasks)
                 self.assertTrue(app._account_plan_unavailable)
+        finally:
+            gate.set()
+
+    async def test_stale_stalled_task_is_replaced_for_future_requests(self):
+        app = ReupApp(Config())
+        gate = threading.Event()
+        started = threading.Event()
+        calls = 0
+        network = CloudEntitlementsResult(
+            entitlements={},
+            auth=CloudAuthStatus(state=CloudSessionState.NETWORK_ERROR),
+            metadata_available=False,
+        )
+
+        def stalled(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            started.set()
+            gate.wait(2)
+            return network
+
+        try:
+            with (
+                patch("ite.ui.reup._cloud.CLOUD_STATUS_TIMEOUT_SEC", 0.02),
+                patch("ite.ui.reup._cloud.CLOUD_STATUS_TASK_MAX_AGE_SEC", 0.05),
+                patch(
+                    "ite.ui.reup._cloud.get_cloud_entitlements_result",
+                    side_effect=stalled,
+                ),
+                patch.object(app, "refresh_header"),
+                patch.object(app, "post_notice"),
+            ):
+                await app._refresh_account_plan_badge()
+                self.assertTrue(started.is_set())
+                first = app._cloud_status_tasks["plan"]
+                self.assertEqual(calls, 1)
+                await asyncio.sleep(0.06)
+                await app._refresh_account_plan_badge()
+                second = app._cloud_status_tasks["plan"]
+                self.assertIsNot(second, first)
+                self.assertTrue(first.cancelled())
+                self.assertEqual(calls, 2)
+                gate.set()
+                await second
+                await asyncio.sleep(0)
+                self.assertNotIn("plan", app._cloud_status_tasks)
         finally:
             gate.set()
 

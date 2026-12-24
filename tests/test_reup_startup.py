@@ -1010,7 +1010,13 @@ class ReupStartupTests(unittest.TestCase):
                     return_value=result,
                 ),
                 patch.object(app, "refresh_header") as refresh_header,
+                patch.object(app, "post_notice"),
             ):
+                await app._refresh_account_plan_badge()
+                await app._refresh_account_plan_badge()
+                self.assertTrue(app._account_plan_is_pro)
+                self.assertFalse(app._account_plan_unavailable)
+                refresh_header.assert_not_called()
                 await app._refresh_account_plan_badge()
 
             self.assertIsNone(app._account_plan_is_pro)

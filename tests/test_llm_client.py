@@ -225,6 +225,35 @@ class LLMClientTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await client._cloud_complete_text(messages), "hello")
             self.assertEqual(post.await_args.args[1]["reasoningEffort"], "max")
 
+    async def test_subq_savant_1_5_forces_temperature_one_for_text_and_chat(self) -> None:
+        client = LLMClient(self._bundled_config("subq-savant-1.5"))
+        messages = [{"role": "user", "content": "hello"}]
+        session = object()
+        streamed = []
+
+        async def stream(_session, payload):
+            streamed.append(payload)
+            yield StreamEvent(type=StreamEventType.MESSAGE_COMPLETE, reasoning_content="working")
+
+        client.config.model.temperature = 0.2
+        with (
+            patch.object(client, "_resolve_cloud_session", return_value=session),
+            patch.object(client, "_stream_cloud_inference_events", side_effect=stream),
+            patch.object(
+                client,
+                "_post_cloud_inference",
+                AsyncMock(return_value=(200, {"ok": True, "output": "hello"})),
+            ) as post,
+        ):
+            events = [event async for event in client._cloud_chat_completion(messages)]
+            self.assertEqual(events[-1].reasoning_content, "working")
+            self.assertEqual(streamed[0]["temperature"], 1.0)
+            self.assertEqual(
+                await client._cloud_complete_text(messages, temperature=0.2),
+                "hello",
+            )
+            self.assertEqual(post.await_args.args[1]["temperature"], 1.0)
+
     async def test_cloud_stream_falls_back_to_plain_payload_for_old_api(self) -> None:
         captured: list[dict] = []
         config = self._bundled_config()

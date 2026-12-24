@@ -3,11 +3,12 @@ import os
 import stat
 import tempfile
 import unittest
-from io import BytesIO
 from pathlib import Path
-from urllib.error import HTTPError
 from unittest.mock import patch
 
+import httpx
+
+from ite.cloud import auth
 from ite.cloud.auth import (
     CloudSessionState,
     CloudSession,
@@ -563,37 +564,49 @@ class CloudAuthTests(unittest.TestCase):
         post_json.assert_not_called()
 
     def test_post_json_handles_non_json_http_error_body(self) -> None:
-        error = HTTPError(
-            "https://example.test/auth/refresh",
+        url = "https://example.test/auth/refresh"
+        response = httpx.Response(
             403,
-            "Forbidden",
-            {},
-            BytesIO(b"<html>Just a moment...</html>"),
+            content=b"<html>Just a moment...</html>",
+            request=httpx.Request("POST", url),
         )
 
-        with patch("ite.cloud.auth.urlopen", side_effect=error):
-            status, payload = _post_json(
-                "https://example.test/auth/refresh",
-                {"refreshToken": "refresh"},
-            )
+        with patch("ite.cloud.auth._request_json", return_value=response):
+            status, payload = _post_json(url, {"refreshToken": "refresh"})
 
         self.assertEqual(status, 403)
         self.assertEqual(payload, {})
 
     def test_get_json_handles_non_json_http_error_body(self) -> None:
-        error = HTTPError(
-            "https://example.test/me",
+        url = "https://example.test/me"
+        response = httpx.Response(
             503,
-            "Service Unavailable",
-            {},
-            BytesIO(b"<!DOCTYPE html><title>Service Suspended</title>"),
+            content=b"<!DOCTYPE html><title>Service Suspended</title>",
+            request=httpx.Request("GET", url),
         )
 
-        with patch("ite.cloud.auth.urlopen", side_effect=error):
-            status, payload = _get_json("https://example.test/me")
+        with (
+            patch("ite.cloud.auth._request_json", return_value=response),
+            patch("ite.cloud.auth.time.sleep"),
+        ):
+            status, payload = _get_json(url)
 
         self.assertEqual(status, 503)
         self.assertEqual(payload, {})
+
+    def test_cloud_http_client_is_shared_with_keepalive_pool(self) -> None:
+        with (
+            patch.object(auth, "_CLOUD_HTTP_CLIENT", None),
+            patch("ite.cloud.auth.httpx.Client") as client_cls,
+        ):
+            self.assertIs(
+                auth._get_cloud_http_client(),
+                auth._get_cloud_http_client(),
+            )
+        client_cls.assert_called_once()
+        kwargs = client_cls.call_args.kwargs
+        self.assertTrue(kwargs["follow_redirects"])
+        self.assertIn("limits", kwargs)
 
     def test_is_cloud_api_reachable_accepts_auth_required_response(self) -> None:
         with patch("ite.cloud.auth._get_json", return_value=(401, {})) as get_json:

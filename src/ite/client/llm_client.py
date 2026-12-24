@@ -111,7 +111,14 @@ class LLMClient:
 
     def _get_cloud_client(self) -> httpx.AsyncClient:
         if self._cloud_client is None:
-            self._cloud_client = httpx.AsyncClient(timeout=300.0)
+            self._cloud_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(300.0, connect=10.0),
+                limits=httpx.Limits(
+                    max_connections=4,
+                    max_keepalive_connections=2,
+                    keepalive_expiry=300.0,
+                ),
+            )
         return self._cloud_client
 
     def get_client(self) -> AsyncOpenAI:
@@ -534,14 +541,14 @@ class LLMClient:
 
         for attempt in range(max_attempts):
             try:
-                async with httpx.AsyncClient(timeout=300.0) as client:
-                    response = await client.post(
-                        self._cloud_inference_endpoint(session),
-                        headers=self._cloud_headers(session),
-                        json=self._encoded_cloud_request_payload(request_payload)
-                        if use_encoded_payload
-                        else request_payload,
-                    )
+                client = self._get_cloud_client()
+                response = await client.post(
+                    self._cloud_inference_endpoint(session),
+                    headers=self._cloud_headers(session),
+                    json=self._encoded_cloud_request_payload(request_payload)
+                    if use_encoded_payload
+                    else request_payload,
+                )
             except httpx.HTTPError as exc:
                 last_error = exc
                 if attempt < (max_attempts - 1) and self._is_retryable_cloud_failure(error=exc):
@@ -1140,6 +1147,8 @@ class LLMClient:
             request_payload["temperature"] = 1.0
             request_payload["top_p"] = 0.95
             request_payload["top_k"] = 64
+        if is_subq_savant_model(self.config.model_name):
+            request_payload["temperature"] = 1.0
         
         if _is_deepseek_model_name(model_name):
             request_payload["reasoningEffort"] = self._reasoning_effort_value()
@@ -1213,6 +1222,8 @@ class LLMClient:
             "maxTokens": max_tokens if max_tokens is not None else CLOUD_TEXT_MAX_TOKENS,
             "temperature": temperature if temperature is not None else self.config.temperature,
         }
+        if is_subq_savant_model(self.config.model_name):
+            request_payload["temperature"] = 1.0
         if self.config.model.reasoning_effort in {"none", "minimal", "low", "medium", "high", "xhigh", "max"}:
             request_payload["reasoningEffort"] = self.config.model.reasoning_effort
 

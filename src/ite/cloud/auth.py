@@ -3,7 +3,6 @@ from __future__ import annotations
 import base64
 import json
 import os
-import socket
 import ssl
 import threading
 import time
@@ -11,13 +10,12 @@ import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
 
 import certifi
+import httpx
 from rich.console import Console
-from ite.cloud.request_budget import http_settings
 
+from ite.cloud.request_budget import http_settings
 from ite.config.config import Config
 from ite.config.config import DEFAULT_CLOUD_CLIENT_ID
 from ite.config.loader import get_data_dir
@@ -49,6 +47,8 @@ _REMOTE_ENTITLEMENT_GRACE_SECONDS = 72 * 60 * 60
 _ENTITLEMENT_GRACE_SECONDS = 3600  # 1 hour — fallback when /auth/me flakes after session validation
 _CLOUD_ACCESS_TOKEN_CACHE: dict[tuple[str, str], tuple[str, float]] = {}
 _CLOUD_SESSION_REFRESH_LOCK = threading.Lock()
+_CLOUD_HTTP_CLIENT_LOCK = threading.Lock()
+_CLOUD_HTTP_CLIENT: httpx.Client | None = None
 
 
 @dataclass
@@ -331,62 +331,97 @@ def clear_cloud_auth(*, revoke_remote: bool = True) -> bool:
     return cleared
 
 
-def _post_json(
+def _get_cloud_http_client() -> httpx.Client:
+    global _CLOUD_HTTP_CLIENT
+    with _CLOUD_HTTP_CLIENT_LOCK:
+        if _CLOUD_HTTP_CLIENT is None:
+            _CLOUD_HTTP_CLIENT = httpx.Client(
+                verify=_SSL_CONTEXT,
+                follow_redirects=True,
+                limits=httpx.Limits(
+                    max_connections=16,
+                    max_keepalive_connections=8,
+                    keepalive_expiry=300.0,
+                ),
+            )
+        return _CLOUD_HTTP_CLIENT
+
+
+def _request_json(
+    method: str,
     url: str,
-    payload: dict[str, Any],
     *,
+    payload: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float,
+) -> httpx.Response:
+    return _get_cloud_http_client().request(
+        method,
+        url,
+        json=payload,
+        headers=headers,
+        timeout=timeout,
+    )
+
+
+def _decode_http_response(response: httpx.Response) -> dict[str, Any]:
+    try:
+        body = response.content.decode("utf-8")
+    except UnicodeDecodeError:
+        return {}
+    return _decode_json_body(body)
+
+
+def _request_json_with_retries(
+    method: str,
+    url: str,
+    *,
+    payload: dict[str, Any] | None = None,
     access_token: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    headers: dict[str, str] = {"content-type": "application/json"}
+    headers: dict[str, str] = {"accept": "application/json"}
+    if payload is not None:
+        headers["content-type"] = "application/json"
     if access_token:
         headers["authorization"] = f"Bearer {access_token}"
     last_error: Exception | None = None
     _timeout, retries = http_settings(_CLOUD_HTTP_TIMEOUT_SEC, _CLOUD_HTTP_MAX_RETRIES)
     for attempt in range(retries + 1):
         try:
-            request = Request(
+            timeout = http_settings(
+                _CLOUD_HTTP_TIMEOUT_SEC, _CLOUD_HTTP_MAX_RETRIES
+            )[0]
+            response = _request_json(
+                method,
                 url,
-                data=json.dumps(payload).encode("utf-8"),
+                payload=payload,
                 headers=headers,
-                method="POST",
+                timeout=timeout,
             )
-            with urlopen(
-                request,
-                timeout=http_settings(_CLOUD_HTTP_TIMEOUT_SEC, _CLOUD_HTTP_MAX_RETRIES)[0],
-                context=_SSL_CONTEXT,
-            ) as response:
-                body = response.read().decode("utf-8")
-                return int(response.status), _decode_json_body(body)
-        except HTTPError as exc:
-            body = exc.read().decode("utf-8")
-            error_payload = _decode_json_body(body)
-            status = int(exc.code)
+            status = int(response.status_code)
+            decoded = _decode_http_response(response)
             if status >= 500 and attempt < retries:
-                last_error = exc
                 time.sleep(min(2**attempt, 30))
                 continue
-            return status, error_payload
-        except (TimeoutError, socket.timeout) as exc:
+            return status, decoded
+        except (TimeoutError, httpx.TimeoutException) as exc:
             last_error = exc
             if attempt < retries:
                 time.sleep(min(2**attempt, 30))
                 continue
-        except URLError as exc:
+        except (httpx.TransportError, OSError) as exc:
             last_error = exc
             if attempt < retries:
                 time.sleep(min(2**attempt, 30))
                 continue
-        except OSError as exc:
-            last_error = exc
-            if attempt < retries:
-                time.sleep(min(2**attempt, 30))
-                continue
-    if isinstance(last_error, (TimeoutError, socket.timeout)):
+    if isinstance(last_error, (TimeoutError, httpx.TimeoutException)):
         raise CloudConnectionError(
             "iTE Cloud API took too long to respond. Check your connection and try again."
         ) from last_error
-    if isinstance(last_error, URLError):
-        raise CloudConnectionError(f"Could not reach iTE Cloud API: {last_error}") from last_error
+    if isinstance(last_error, httpx.TransportError):
+        raise CloudConnectionError(
+            f"Could not reach iTE Cloud API: {last_error}"
+        ) from last_error
     if isinstance(last_error, OSError):
         raise CloudConnectionError(
             "Could not reach iTE Cloud API. Check your connection and try again."
@@ -396,58 +431,25 @@ def _post_json(
     )
 
 
+def _post_json(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    access_token: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    return _request_json_with_retries(
+        "POST",
+        url,
+        payload=payload,
+        access_token=access_token,
+    )
+
+
 def _get_json(url: str, access_token: str | None = None) -> tuple[int, dict[str, Any]]:
-    headers = {}
-    if access_token:
-        headers["authorization"] = f"Bearer {access_token}"
-    last_error: Exception | None = None
-    _timeout, retries = http_settings(_CLOUD_HTTP_TIMEOUT_SEC, _CLOUD_HTTP_MAX_RETRIES)
-    for attempt in range(retries + 1):
-        try:
-            request = Request(url, headers=headers, method="GET")
-            with urlopen(
-                request,
-                timeout=http_settings(_CLOUD_HTTP_TIMEOUT_SEC, _CLOUD_HTTP_MAX_RETRIES)[0],
-                context=_SSL_CONTEXT,
-            ) as response:
-                body = response.read().decode("utf-8")
-                return int(response.status), _decode_json_body(body)
-        except HTTPError as exc:
-            body = exc.read().decode("utf-8")
-            error_payload = _decode_json_body(body)
-            status = int(exc.code)
-            if status >= 500 and attempt < retries:
-                last_error = exc
-                time.sleep(min(2**attempt, 30))
-                continue
-            return status, error_payload
-        except (TimeoutError, socket.timeout) as exc:
-            last_error = exc
-            if attempt < retries:
-                time.sleep(min(2**attempt, 30))
-                continue
-        except URLError as exc:
-            last_error = exc
-            if attempt < retries:
-                time.sleep(min(2**attempt, 30))
-                continue
-        except OSError as exc:
-            last_error = exc
-            if attempt < retries:
-                time.sleep(min(2**attempt, 30))
-                continue
-    if isinstance(last_error, (TimeoutError, socket.timeout)):
-        raise CloudConnectionError(
-            "iTE Cloud API took too long to respond. Check your connection and try again."
-        ) from last_error
-    if isinstance(last_error, URLError):
-        raise CloudConnectionError(f"Could not reach iTE Cloud API: {last_error}") from last_error
-    if isinstance(last_error, OSError):
-        raise CloudConnectionError(
-            "Could not reach iTE Cloud API. Check your connection and try again."
-        ) from last_error
-    raise CloudConnectionError(
-        "Could not reach iTE Cloud API. Check your connection and try again."
+    return _request_json_with_retries(
+        "GET",
+        url,
+        access_token=access_token,
     )
 
 
