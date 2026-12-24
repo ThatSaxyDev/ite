@@ -347,7 +347,7 @@ class LLMClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attempts, 2)
         self.assertEqual(events, [StreamEventType.RETRYING, StreamEventType.MESSAGE_COMPLETE])
 
-    async def test_cloud_does_not_retry_disconnected_accepted_stream(self) -> None:
+    async def test_cloud_retries_disconnected_accepted_stream_before_output(self) -> None:
         client = LLMClient(self._bundled_config())
         session = SimpleNamespace(api_url="http://localhost:4000", access_token="test")
         attempts = 0
@@ -357,14 +357,57 @@ class LLMClientTests(unittest.IsolatedAsyncioTestCase):
                 yield b'{"type":"start"}\n'
                 raise httpx.RemoteProtocolError("disconnected")
 
+        class HealthyStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'{"type":"text_delta","content":"Recovered."}\n'
+                yield b'{"type":"message_complete","finishReason":"stop","usage":{}}\n'
+
         async def handle(_request):
             nonlocal attempts
             attempts += 1
-            return httpx.Response(200, stream=BrokenStream())
+            if attempts == 1:
+                return httpx.Response(200, stream=BrokenStream())
+            return httpx.Response(200, stream=HealthyStream())
 
         client._cloud_client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
         self.addAsyncCleanup(client.close)
-        with self.assertRaises(httpx.RemoteProtocolError):
+        with patch("ite.client.llm_client.asyncio.sleep", new=AsyncMock()):
+            events = []
+            async for event in client._stream_cloud_inference_events(session, {}):
+                events.append(event)
+        self.assertEqual(attempts, 2)
+        self.assertEqual(
+            [event.type for event in events],
+            [
+                StreamEventType.RETRYING,
+                StreamEventType.TEXT_DELTA,
+                StreamEventType.MESSAGE_COMPLETE,
+            ],
+        )
+
+    async def test_cloud_does_not_retry_disconnected_accepted_stream_after_output(
+        self,
+    ) -> None:
+        client = LLMClient(self._bundled_config())
+        session = SimpleNamespace(api_url="http://localhost:4000", access_token="test")
+        attempts = 0
+
+        class PartiallyDeliveredStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'{"type":"text_delta","content":"partial"}\n'
+                raise httpx.RemoteProtocolError("disconnected")
+
+        async def handle(_request):
+            nonlocal attempts
+            attempts += 1
+            return httpx.Response(200, stream=PartiallyDeliveredStream())
+
+        client._cloud_client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        self.addAsyncCleanup(client.close)
+        with (
+            self.assertRaises(httpx.RemoteProtocolError),
+            patch("ite.client.llm_client.asyncio.sleep", new=AsyncMock()),
+        ):
             async for _ in client._stream_cloud_inference_events(session, {}):
                 pass
         self.assertEqual(attempts, 1)

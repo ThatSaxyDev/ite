@@ -305,6 +305,15 @@ class LLMClient:
             return CLOUD_AGENT_MAX_TOKENS_DEEPSEEK
         return CLOUD_AGENT_MAX_TOKENS_DEFAULT
 
+    def cloud_agent_max_output_tokens(self) -> int | None:
+        """Return the cloud output-token cap for the active model, if cloud-routed."""
+        if not self._is_cloud_model():
+            return None
+        model_name = self._resolve_cloud_model_name()
+        if not model_name:
+            return None
+        return self._cloud_agent_max_tokens(model_name)
+
     def _cloud_inference_endpoint(self, session: Any) -> str:
         return f"{session.api_url.rstrip('/')}/inference/chat"
 
@@ -589,6 +598,7 @@ class LLMClient:
             admitted = False
             received_headers = False
             completed = False
+            emitted_output = False
             try:
                 async with AsyncExitStack() as stack:
                     # The gateway sends headers before asking the provider to
@@ -686,6 +696,7 @@ class LLMClient:
                         if event_type == "text_delta":
                             content = str(event.get("content") or "")
                             if content:
+                                emitted_output = True
                                 yield StreamEvent(
                                     type=StreamEventType.TEXT_DELTA,
                                     text_delta=TextDelta(content=content),
@@ -693,6 +704,7 @@ class LLMClient:
                             continue
 
                         if event_type == "tool_call_start":
+                            emitted_output = True
                             yield StreamEvent(
                                 type=StreamEventType.TOOL_CALL_START,
                                 tool_call_delta=ToolCallDelta(
@@ -703,6 +715,7 @@ class LLMClient:
                             continue
 
                         if event_type == "tool_call_delta":
+                            emitted_output = True
                             yield StreamEvent(
                                 type=StreamEventType.TOOL_CALL_DELTA,
                                 tool_call_delta=ToolCallDelta(
@@ -714,6 +727,7 @@ class LLMClient:
                             continue
 
                         if event_type == "tool_call_complete":
+                            emitted_output = True
                             yield StreamEvent(
                                 type=StreamEventType.TOOL_CALL_COMPLETE,
                                 tool_call=ToolCall(
@@ -769,6 +783,12 @@ class LLMClient:
                             )
                             return
                 if not completed:
+                    if not emitted_output and retries_left:
+                        retries_left -= 1
+                        yield StreamEvent(StreamEventType.RETRYING)
+                        await asyncio.sleep(backoff)
+                        backoff *= 2
+                        continue
                     yield StreamEvent(
                         type=StreamEventType.ERROR,
                         error="iTE Cloud closed the response before the model finished.",
@@ -776,12 +796,22 @@ class LLMClient:
                 return
             except Exception as exc:
                 logger.debug(
-                    "Cloud inference transport failure: phase=%s error_type=%s",
+                    "Cloud inference transport failure: phase=%s error_type=%s "
+                    "emitted_output=%s",
                     "stream" if received_headers else "response_headers",
                     type(exc).__name__,
+                    emitted_output,
                 )
-                if admitted or not retries_left or not (
-                    _is_ssl_error(exc) or self._is_retryable_cloud_failure(error=exc)
+                retryable = _is_ssl_error(exc) or self._is_retryable_cloud_failure(
+                    error=exc
+                )
+                # Once the gateway has admitted the request, only retry while
+                # nothing has been streamed to the turn. Replaying after text or
+                # tool deltas were visible would duplicate the model output.
+                if (
+                    not retries_left
+                    or not retryable
+                    or (admitted and emitted_output)
                 ):
                     raise
                 if not received_headers and isinstance(exc, httpx.TimeoutException):

@@ -2679,6 +2679,7 @@ class ReupCommandPaletteTests(unittest.TestCase):
             app = self._app()
             app.agent = SimpleNamespace(
                 session=SimpleNamespace(
+                    session_id="s1",
                     plan_mode_enabled=False,
                     plan_phase="idle",
                 )
@@ -2739,6 +2740,7 @@ class ReupCommandPaletteTests(unittest.TestCase):
             app = self._app()
             app.agent = SimpleNamespace(
                 session=SimpleNamespace(
+                    session_id="s1",
                     plan_mode_enabled=False,
                     plan_phase="idle",
                 )
@@ -2791,6 +2793,54 @@ class ReupCommandPaletteTests(unittest.TestCase):
 
         asyncio.run(run_test())
 
+    def test_agent_error_treats_cloud_connect_message_as_silent_recovery(
+        self,
+    ) -> None:
+        async def run_test() -> None:
+            app = self._app()
+            app.agent = SimpleNamespace(
+                session=SimpleNamespace(
+                    session_id="s1",
+                    plan_mode_enabled=False,
+                    plan_phase="idle",
+                )
+            )
+            app._active_session_id = lambda: "s1"  # type: ignore[method-assign]
+            run_state = app._run_state("s1")
+            run_state.active_turn_id = 1
+            run_state.last_turn_payload = {
+                "message": "Audit the repo.",
+                "display_message": "Audit the repo.",
+                "attachments": [],
+            }
+            run_state.turn_made_progress = True
+
+            with (
+                patch.object(app, "post_system") as post_system,
+                patch.object(app, "post_notice") as post_notice,
+                patch.object(app, "post_recovery_status") as post_recovery,
+                patch.object(app, "refresh_header"),
+                patch.object(app, "_schedule_usage_meta_refresh_for_cloud_model"),
+                patch.object(app, "_cancel_activity_resume_timer"),
+                patch.object(app, "_hide_activity_indicator", AsyncMock()),
+            ):
+                await app.handle_agent_event(
+                    AgentEvent.agent_error(
+                        "iTE couldn’t connect right now. Please try again shortly."
+                    ),
+                    "s1",
+                    1,
+                )
+
+            self.assertEqual(run_state.failure_recovery_attempts, 1)
+            self.assertIsNotNone(run_state.failure_recovery_payload)
+            self.assertTrue(run_state.silent_recovery_active)
+            post_system.assert_not_called()
+            post_notice.assert_not_called()
+            post_recovery.assert_not_called()
+
+        asyncio.run(run_test())
+
     def test_agent_error_treats_incomplete_bundled_stream_as_silent_recovery(
         self,
     ) -> None:
@@ -2798,6 +2848,7 @@ class ReupCommandPaletteTests(unittest.TestCase):
             app = self._app()
             app.agent = SimpleNamespace(
                 session=SimpleNamespace(
+                    session_id="s1",
                     plan_mode_enabled=False,
                     plan_phase="idle",
                 )
@@ -2847,6 +2898,7 @@ class ReupCommandPaletteTests(unittest.TestCase):
             app = self._app()
             app.agent = SimpleNamespace(
                 session=SimpleNamespace(
+                    session_id="s1",
                     plan_mode_enabled=False,
                     plan_phase="idle",
                 )

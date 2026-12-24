@@ -1897,6 +1897,12 @@ class ComposerMixin:
             or "connection reset by peer" in text
             or "connection lost" in text
             or "could not reach ite cloud api" in text
+            or "ite couldn’t connect right now" in text
+            or "ite couldn't connect right now" in text
+            or "ite couldn’t complete that request right now" in text
+            or "ite couldn't complete that request right now" in text
+            or "did not respond in time" in text
+            or "closed the response before the model finished" in text
             or "connection error" in text
             or "ssl error" in text
         )

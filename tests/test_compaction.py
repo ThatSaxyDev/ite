@@ -135,6 +135,26 @@ class CompactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("rolling checkpoint", requests[1][1]["content"])
         self.assertEqual(context.get_snapshot_messages()[0]["content"], text)
 
+    async def test_cloud_compaction_reserves_output_budget_for_reasoning(self) -> None:
+        context = ContextManager(Config(cwd=".", api_key="test"))
+        context.add_user_message("Continue the work.")
+        requests = []
+
+        async def complete(messages, tools=None, stream=True):
+            requests.append(messages)
+            yield StreamEvent(
+                type=StreamEventType.MESSAGE_COMPLETE,
+                text_delta=TextDelta("checkpoint"),
+            )
+
+        client = _FakeClient([])
+        client.chat_completion = complete
+        client.cloud_agent_max_output_tokens = lambda: 4096  # type: ignore[attr-defined]
+        summary, _ = await ChatCompactor(client).compact(context)
+
+        self.assertEqual(summary, "checkpoint")
+        self.assertIn("within 3072 tokens", requests[0][0]["content"])
+
     async def test_incomplete_summary_is_rejected_without_changing_context(
         self,
     ) -> None:

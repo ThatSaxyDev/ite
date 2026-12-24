@@ -96,6 +96,21 @@ class ChatCompactor:
             / context_manager.token_estimate_ratio
         )
         summary_budget = min(8192, max(1, window // 5))
+        output_cap_getter = getattr(
+            self.client, "cloud_agent_max_output_tokens", None
+        )
+        if callable(output_cap_getter):
+            try:
+                output_cap = output_cap_getter()
+            except Exception:  # noqa: BLE001 - cap lookup must not block compaction
+                output_cap = None
+            if isinstance(output_cap, int) and output_cap > 0:
+                # Reasoning tokens share the cloud response budget. Keep the
+                # requested summary comfortably inside the model's output cap
+                # so the response finishes with stop instead of length.
+                summary_budget = min(
+                    summary_budget, max(256, (output_cap * 3) // 4)
+                )
         instruction = (
             prompt if prompt is not None else get_compaction_prompt()
         ) + f"\nKeep the complete summary within {summary_budget} tokens."
